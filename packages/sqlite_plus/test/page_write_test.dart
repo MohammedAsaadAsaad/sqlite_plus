@@ -611,6 +611,120 @@ CREATE TABLE bench (
     await expectPinned(
         db.exportImage(), 'PRAGMA integrity_check; SELECT count(*) FROM t;');
   });
+
+  test('hot single-row autocommit page deltas survive redo crash recovery',
+      () async {
+    final crash = CrashController();
+    final dbFile = ModelFile(await _emptyImage(), crash);
+    final journalFile = ModelFile(Uint8List(0), crash);
+    final pager = await RollbackJournalPager.open(dbFile, journalFile);
+    final db = await MutableSqliteDatabase.fromImagePager(pager);
+    await db.execute(
+        'CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL, n INTEGER NOT NULL)');
+    const count = 600;
+    for (var i = 1; i <= count; i++) {
+      await db.execute(
+          'INSERT INTO bench(id, name, body, n) VALUES (?, ?, ?, ?)',
+          [i, 'n$i', 'b$i', i]);
+    }
+    for (var i = 1; i <= count; i++) {
+      await db.execute('UPDATE bench SET n = n + 1 WHERE id = ?', [i]);
+    }
+    for (var i = 1; i <= 300; i++) {
+      await db.execute('DELETE FROM bench WHERE id = ?', [i]);
+    }
+    // Simulate power loss before close() checkpoints the redo log.
+    final recoveryCrash = CrashController();
+    final recoveredDb = ModelFile(dbFile.durable, recoveryCrash);
+    final recoveredJournal = ModelFile(journalFile.durable, recoveryCrash);
+    final reopenedPager =
+        await RollbackJournalPager.open(recoveredDb, recoveredJournal);
+    final reopened = await MutableSqliteDatabase.fromImagePager(reopenedPager);
+    addTearDown(reopened.close);
+    final summary = await reopened.query('SELECT count(*), sum(n) FROM bench');
+    expect(summary.rows.single, [BigInt.from(300), BigInt.from(135450)]);
+    expect((await reopened.query('PRAGMA integrity_check')).rows.single.single,
+        'ok');
+    await expectPinned(reopened.exportImage(),
+        'PRAGMA integrity_check; SELECT count(*), sum(n) FROM bench;');
+    await db.close();
+  });
+
+  test(
+      'ascending, descending, and interleaved single-row deletes empty multi-leaf trees cleanly',
+      () async {
+    for (final order in ['asc', 'desc', 'interleaved']) {
+      final crash = CrashController();
+      final dbFile = ModelFile(await _emptyImage(), crash);
+      final journalFile = ModelFile(Uint8List(0), crash);
+      final pager = await RollbackJournalPager.open(dbFile, journalFile);
+      final db = await MutableSqliteDatabase.fromImagePager(pager);
+      await db.execute(
+          'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL)');
+      const count = 500;
+      for (var i = 1; i <= count; i++) {
+        await db.execute('INSERT INTO items(id, name, n) VALUES (?, ?, ?)',
+            [i, 'name_$i', i]);
+      }
+      final ids = switch (order) {
+        'asc' => [for (var i = 1; i <= count; i++) i],
+        'desc' => [for (var i = count; i >= 1; i--) i],
+        _ => [
+            for (var i = 1; i <= count; i += 2) i,
+            for (var i = count; i >= 2; i -= 2) i,
+          ],
+      };
+      for (var step = 0; step < ids.length; step++) {
+        await db.execute('DELETE FROM items WHERE id = ?', [ids[step]]);
+        if (step == 249) {
+          expect((await db.query('PRAGMA integrity_check')).rows.single.single,
+              'ok');
+        }
+      }
+      expect((await db.query('SELECT count(*) FROM items')).rows.single.single,
+          BigInt.zero);
+      expect(
+          (await db.query('PRAGMA integrity_check')).rows.single.single, 'ok');
+      final image = db.exportImage();
+      await db.close();
+      await expectPinned(
+          image, 'PRAGMA integrity_check; SELECT count(*) FROM items;');
+    }
+  });
+
+  test('crash during commitPageDelta sync preserves exact prior committed row',
+      () async {
+    final crash = CrashController();
+    final dbFile = ModelFile(await _emptyImage(), crash);
+    final journalFile = ModelFile(Uint8List(0), crash);
+    final pager = await RollbackJournalPager.open(dbFile, journalFile);
+    final db = await MutableSqliteDatabase.fromImagePager(pager);
+    await db.execute(
+        'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL)');
+    for (var i = 1; i <= 50; i++) {
+      await db.execute(
+          'INSERT INTO items(id, name, n) VALUES (?, ?, ?)', [i, 'n$i', i]);
+    }
+    crash.crashAt = crash.operations + 1;
+    await expectLater(
+      db.execute('UPDATE items SET n = n + 1 WHERE id = ?', [25]),
+      throwsA(isA<SimulatedCrash>()),
+    );
+    crash.crashAt = null;
+    dbFile.crash();
+    journalFile.crash();
+    final reopenedPager = await RollbackJournalPager.open(dbFile, journalFile);
+    final reopened = await MutableSqliteDatabase.fromImagePager(reopenedPager);
+    addTearDown(reopened.close);
+    expect(
+        (await reopened.query('SELECT n FROM items WHERE id = 25'))
+            .rows
+            .single
+            .single,
+        BigInt.from(25));
+    expect((await reopened.query('PRAGMA integrity_check')).rows.single.single,
+        'ok');
+  });
 }
 
 Future<Uint8List> _emptyImage() async {

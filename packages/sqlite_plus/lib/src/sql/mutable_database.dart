@@ -692,18 +692,38 @@ final class MutableSqliteDatabase {
                 }
                 state.noteAddendJournaled();
               } else {
-                final image = state.durableImage();
-                try {
-                  await journal.commitImage(image);
-                } catch (_) {
-                  _failed = true;
-                  rethrow;
+                final delta = journal is RollbackJournalPager
+                    ? state.tryFastPageDelta()
+                    : null;
+                if (delta != null) {
+                  try {
+                    await (journal as RollbackJournalPager)
+                        .commitPageDelta(delta.changedPages, delta.pageCount);
+                  } catch (_) {
+                    _failed = true;
+                    rethrow;
+                  }
+                  _dropReader();
+                  _flexibleAutoVacuum.remove('main');
+                  _image = delta.applyTo(_image, journal.pageSize);
+                  state.rebaseSingleOp(_image);
+                  _liveMain = state;
+                  _liveMainImage = _image;
+                  _dirtyMain = false;
+                } else {
+                  final image = state.durableImage();
+                  try {
+                    await journal.commitImage(image);
+                  } catch (_) {
+                    _failed = true;
+                    rethrow;
+                  }
+                  _storeImage('main', image);
+                  state.rebase(_image);
+                  _liveMain = state;
+                  _liveMainImage = _image;
+                  _dirtyMain = false;
                 }
-                _storeImage('main', image);
-                state.rebase(_image);
-                _liveMain = state;
-                _liveMainImage = _image;
-                _dirtyMain = false;
               }
             }
           }
