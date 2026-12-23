@@ -208,8 +208,9 @@ final class BtreeReader {
           {bool reverse = false}) =>
       _scan(rootPage, false, compare, null, reverse);
 
-  Stream<BtreeRecord> seekTable(int rootPage, int Function(BigInt) compare) =>
-      _scan(rootPage, true, null, compare);
+  Stream<BtreeRecord> seekTable(int rootPage, int Function(BigInt) compare,
+          {bool reverse = false}) =>
+      _scan(rootPage, true, null, compare, reverse);
 
   Stream<BtreeRecord> _scan(int root, bool table,
       [int Function(List<Object?>)? compare,

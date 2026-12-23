@@ -361,13 +361,18 @@ class _BrowserPageState extends State<BrowserPage> {
                           object: _selected,
                           slice: _slice,
                           busy: _busy,
-                          onFirst: _slice.offset == 0 ? null : () => _load(0),
-                          onPrevious:
-                              _slice.offset == 0 ? null : () => _move(-1),
+                          onFirst: (_slice.hasPrevious || _slice.offset != 0)
+                              ? () => _load(0)
+                              : null,
+                          onPrevious: (_slice.hasPrevious || _slice.offset > 0)
+                              ? () => _move(-1)
+                              : null,
                           onNext: _hasNext ? () => _move(1) : null,
-                          onLast: _lastOffset == null
-                              ? null
-                              : () => _load(_lastOffset!),
+                          onLast: _lastOffset != null
+                              ? () => _load(_lastOffset!)
+                              : (_canKeyset && _hasNext)
+                                  ? () => _load(-1, fromEnd: true)
+                                  : null,
                           onJump: _jump,
                           onInsert: _selected == null ? null : _insert,
                           onEdit: _edit,
@@ -640,14 +645,26 @@ class _BrowserPageState extends State<BrowserPage> {
     }, progress: shown);
   }
 
+  bool get _canKeyset =>
+      session.isPaged &&
+      _slice.hasRowid &&
+      _sortColumn == null &&
+      _searches.isEmpty;
+
   bool get _hasNext {
     if (_slice.totalKnown) {
-      return _slice.offset + _slice.rows.length < _slice.total;
+      return _slice.offset >= 0 &&
+          _slice.offset + _slice.rows.length < _slice.total;
     }
-    return _slice.rows.length == _slice.limit && _slice.limit > 0;
+    return _slice.hasMore;
   }
 
-  Future<void> _load(int offset) async {
+  Future<void> _load(
+    int offset, {
+    BigInt? afterRowid,
+    BigInt? beforeRowid,
+    bool fromEnd = false,
+  }) async {
     final selected = _selected;
     if (selected == null) return;
     if (selected.type != 'table' && selected.type != 'view') return;
@@ -658,11 +675,17 @@ class _BrowserPageState extends State<BrowserPage> {
         orderBy: _sortColumn,
         ascending: _sortAscending,
         contains: _searches,
+        afterRowid: afterRowid,
+        beforeRowid: beforeRowid,
+        fromEnd: fromEnd,
       );
       if (!mounted) return;
       setState(() => _slice = slice);
     });
-    if (!mounted || _selected?.name != selected.name || _slice.totalKnown) {
+    if (!mounted ||
+        _selected?.name != selected.name ||
+        _slice.totalKnown ||
+        session.isPaged) {
       return;
     }
     final total = await session.countRows(
@@ -678,12 +701,35 @@ class _BrowserPageState extends State<BrowserPage> {
         total: total,
         offset: _slice.offset,
         limit: _slice.limit,
+        hasMore: _slice.hasMore,
+        hasPrevious: _slice.hasPrevious,
       );
     });
   }
 
   Future<void> _move(int direction) {
-    final next = _slice.offset + direction * _slice.limit;
+    if (_canKeyset && _slice.rows.isNotEmpty) {
+      if (direction > 0) {
+        final lastRowid = _slice.rows.last.first;
+        if (lastRowid is BigInt) {
+          final nextOffset =
+              _slice.offset < 0 ? -1 : _slice.offset + _slice.rows.length;
+          return _load(nextOffset, afterRowid: lastRowid);
+        }
+      } else if (direction < 0) {
+        final firstRowid = _slice.rows.first.first;
+        if (firstRowid is BigInt) {
+          final prevOffset = _slice.offset < 0
+              ? -1
+              : (_slice.offset - _slice.limit < 0
+                  ? 0
+                  : _slice.offset - _slice.limit);
+          return _load(prevOffset, beforeRowid: firstRowid);
+        }
+      }
+    }
+    final base = _slice.offset < 0 ? 0 : _slice.offset;
+    final next = base + direction * _slice.limit;
     return _load(next < 0 ? 0 : next);
   }
 

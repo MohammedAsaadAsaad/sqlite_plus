@@ -47,6 +47,26 @@ void main() {
     expect(pageJump.rows.length, 10);
     expect(pageJump.rows.first[0], BigInt.from(121));
     expect(pageJump.rows.last[0], BigInt.from(130));
+    expect(pageJump.hasMore, isTrue);
+    expect(pageJump.hasPrevious, isTrue);
+
+    // Step backward via O(log N) keyset beforeRowid (returned in ascending order).
+    final pagePrev = await session.slice('records',
+        limit: 10, beforeRowid: BigInt.from(121));
+    expect(pagePrev.rows.length, 10);
+    expect(pagePrev.rows.first[0], BigInt.from(111));
+    expect(pagePrev.rows.last[0], BigInt.from(120));
+    expect(pagePrev.hasMore, isTrue);
+    expect(pagePrev.hasPrevious, isTrue);
+
+    // Jump to end via O(log N) reverse scan without needing COUNT(*).
+    final pageEnd = await session.slice('records', limit: 10, fromEnd: true);
+    expect(pageEnd.rows.length, 10);
+    expect(pageEnd.rows.first[0], BigInt.from(141));
+    expect(pageEnd.rows.last[0], BigInt.from(150));
+    expect(pageEnd.offset, -1);
+    expect(pageEnd.hasMore, isFalse);
+    expect(pageEnd.hasPrevious, isTrue);
 
     // SQL read works; writes and exportBytes fail clearly without crashing.
     final queried =

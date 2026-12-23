@@ -202,16 +202,27 @@ class TableSlice {
     required this.total,
     required this.offset,
     required this.limit,
+    this.hasMore = false,
+    this.hasPrevious = false,
   });
 
   final List<ColumnInfo> columns;
   final List<List<Object?>> rows;
   final bool hasRowid;
 
-  /// `-1` while a full page is still waiting for [BrowserSession.countRows].
+  /// `-1` while a full page is still waiting for [BrowserSession.countRows]
+  /// or when browsing a large paged database without scanning `COUNT(*)`.
   final int total;
+
+  /// 0-based row offset, or `-1` when anchored from the end via keyset paging.
   final int offset;
   final int limit;
+
+  /// True when at least one row exists after this page.
+  final bool hasMore;
+
+  /// True when at least one row exists before this page.
+  final bool hasPrevious;
 
   bool get totalKnown => total >= 0;
 
@@ -508,9 +519,9 @@ class BrowserSession extends ChangeNotifier {
 
   /// One page of [table]. The first value of each row is the rowid when present.
   ///
-  /// Pass [afterRowid] for O(log N) keyset paging on unfiltered, default-order
-  /// rowid tables (essential for multi-gigabyte tables). Otherwise [offset]
-  /// uses `browse` bounded by `LIMIT/OFFSET`.
+  /// Pass [afterRowid], [beforeRowid], or [fromEnd] for O(log N) keyset paging
+  /// on unfiltered, default-order rowid tables (essential for multi-gigabyte
+  /// tables). Otherwise [offset] uses `browse` bounded by `LIMIT/OFFSET`.
   Future<TableSlice> slice(
     String table, {
     int offset = 0,
@@ -519,6 +530,8 @@ class BrowserSession extends ChangeNotifier {
     bool ascending = true,
     Map<String, String> contains = const {},
     BigInt? afterRowid,
+    BigInt? beforeRowid,
+    bool fromEnd = false,
   }) {
     return _enqueue(() async {
       final database = _required();
@@ -533,9 +546,42 @@ class BrowserSession extends ChangeNotifier {
         ascending: ascending,
       );
       final key = _countKey(table, query);
+      final plainOrder = query.where.isEmpty && query.order.isEmpty;
       QueryResult page;
       var hasRowid = true;
-      if (afterRowid != null && query.where.isEmpty && query.order.isEmpty) {
+      var reversed = false;
+
+      if (fromEnd && plainOrder) {
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'ORDER BY rowid DESC LIMIT ?',
+            [window],
+          );
+          reversed = true;
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted LIMIT ? OFFSET ?',
+            [window, offset < 0 ? 0 : offset],
+          );
+        }
+      } else if (beforeRowid != null && plainOrder) {
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'WHERE rowid < ? ORDER BY rowid DESC LIMIT ?',
+            [beforeRowid, window],
+          );
+          reversed = true;
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted LIMIT ? OFFSET ?',
+            [window, offset < 0 ? 0 : offset],
+          );
+        }
+      } else if (afterRowid != null && plainOrder) {
         try {
           page = await database.browse(
             'SELECT rowid AS _browser_rowid, * FROM $quoted '
@@ -546,28 +592,66 @@ class BrowserSession extends ChangeNotifier {
           hasRowid = false;
           page = await database.browse(
             'SELECT * FROM $quoted LIMIT ? OFFSET ?',
-            [window, offset],
+            [window, offset < 0 ? 0 : offset],
           );
         }
       } else {
+        final safeOffset = offset < 0 ? 0 : offset;
         try {
           page = await database.browse(
             'SELECT rowid AS _browser_rowid, * FROM $quoted'
             '${query.where}${query.order} LIMIT ? OFFSET ?',
-            [...query.args, window, offset],
+            [...query.args, window, safeOffset],
           );
         } on SqlException {
           hasRowid = false;
           page = await database.browse(
             'SELECT * FROM $quoted${query.where}${query.order} LIMIT ? OFFSET ?',
-            [...query.args, window, offset],
+            [...query.args, window, safeOffset],
           );
         }
       }
+
+      if (reversed) {
+        final hasPrev = page.rows.length > limit;
+        var rows = (hasPrev ? page.rows.sublist(0, limit) : page.rows)
+            .reversed
+            .toList();
+        var effectiveOffset = hasPrev ? (fromEnd ? -1 : offset) : 0;
+        var hasNext = !fromEnd;
+        // If stepping backwards reached the start with fewer than a full page,
+        // reload the first full page cleanly from offset 0.
+        if (!fromEnd && !hasPrev && rows.length < limit) {
+          final first = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'ORDER BY rowid LIMIT ?',
+            [window],
+          );
+          hasNext = first.rows.length > limit;
+          rows = hasNext ? first.rows.sublist(0, limit) : first.rows;
+          effectiveOffset = 0;
+        }
+        var total = _rowCounts[key];
+        if (!hasPrev && !hasNext) {
+          total = rows.length;
+          _rowCounts[key] = total;
+        }
+        return TableSlice(
+          columns: columns,
+          rows: rows,
+          hasRowid: hasRowid,
+          total: total ?? -1,
+          offset: effectiveOffset,
+          limit: limit,
+          hasMore: hasNext,
+          hasPrevious: hasPrev,
+        );
+      }
+
       final more = page.rows.length > limit;
       final rows = more ? page.rows.sublist(0, limit) : page.rows;
       var total = _rowCounts[key];
-      if (!more && afterRowid == null) {
+      if (!more && afterRowid == null && offset >= 0) {
         total = offset + rows.length;
         _rowCounts[key] = total;
       }
@@ -578,6 +662,8 @@ class BrowserSession extends ChangeNotifier {
         total: total ?? -1,
         offset: offset,
         limit: limit,
+        hasMore: more,
+        hasPrevious: afterRowid != null || offset > 0,
       );
     });
   }

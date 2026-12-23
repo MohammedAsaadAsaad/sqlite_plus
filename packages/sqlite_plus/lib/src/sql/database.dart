@@ -2151,12 +2151,12 @@ final class SqliteDatabase {
             asciiLower(entry.name) == asciiLower(table.name))
         .firstOrNull;
     if (entry == null) return null;
-    final lower = statement.where == null
+    final rowBound = statement.where == null
         ? null
-        : _rowidLowerBound(statement.where!, table, bound);
-    if (statement.where != null && lower == null) return null;
+        : _rowidBound(statement.where!, table, bound);
+    if (statement.where != null && rowBound == null) return null;
     final plan = _plan(statement, table, bound);
-    final ranged = lower != null;
+    final ranged = rowBound != null;
     if (plan.rootPage == null ||
         (ranged
             ? plan.access != 'rowid-range'
@@ -2164,7 +2164,18 @@ final class SqliteDatabase {
                 plan.access != 'index-tree-scan')) {
       return null;
     }
-    if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) return null;
+    var reverseRange = false;
+    if (ranged) {
+      final isUpper = rowBound.$3;
+      if (isUpper) {
+        if (!_isRowidOrder(statement, table, descending: true)) return null;
+        reverseRange = true;
+      } else if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) {
+        return null;
+      }
+    } else if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) {
+      return null;
+    }
     if (limit == 0) {
       return _evaluate(statement, bound, table, <RowValues>[]).materialize();
     }
@@ -2206,20 +2217,27 @@ final class SqliteDatabase {
       input.add(row);
     }
 
-    final resume = lower;
     late final Stream<BtreeRecord> stream;
-    if (resume == null) {
+    if (rowBound == null) {
       stream = plan.access == 'index-tree-scan'
           ? reader.scanIndex(plan.rootPage!, reverse: plan.scanReverse)
           : reader.scanTable(plan.rootPage!, reverse: plan.scanReverse);
     } else {
-      final boundRowid = resume.$1;
-      final inclusive = resume.$2;
-      stream = reader.seekTable(plan.rootPage!, (rowid) {
-        final comparison = rowid.compareTo(boundRowid);
-        if (inclusive ? comparison < 0 : comparison <= 0) return -1;
-        return 0;
-      });
+      final boundRowid = rowBound.$1;
+      final inclusive = rowBound.$2;
+      if (reverseRange) {
+        stream = reader.seekTable(plan.rootPage!, (rowid) {
+          final comparison = rowid.compareTo(boundRowid);
+          if (inclusive ? comparison > 0 : comparison >= 0) return 1;
+          return 0;
+        }, reverse: true);
+      } else {
+        stream = reader.seekTable(plan.rootPage!, (rowid) {
+          final comparison = rowid.compareTo(boundRowid);
+          if (inclusive ? comparison < 0 : comparison <= 0) return -1;
+          return 0;
+        });
+      }
     }
     await for (final record in stream) {
       addRecord(record);
@@ -2228,8 +2246,30 @@ final class SqliteDatabase {
     return _evaluate(statement, bound, table, input).materialize();
   }
 
+  bool _isRowidOrder(SelectStatement statement, CatalogTable table,
+      {required bool descending}) {
+    if (table.withoutRowid || statement.order.length != 1) return false;
+    final term = statement.order.single;
+    if (term.descending != descending || term.nullsFirst != null) return false;
+    final expr = term.expression;
+    if (expr is! ColumnExpr || expr.qualifier != null) return false;
+    final alias = table.rowidAlias;
+    final actual =
+        table.columns.where((entry) => asciiLower(entry.name) == expr.key);
+    return (alias != null && expr.key == asciiLower(alias)) ||
+        (['rowid', '_rowid_', 'oid'].contains(expr.key) && actual.isEmpty);
+  }
+
   /// `rowid > constant` or `rowid >= constant`, including a rowid alias.
   (BigInt, bool)? _rowidLowerBound(
+      Expr where, CatalogTable table, List<Object?> bound) {
+    final parsed = _rowidBound(where, table, bound);
+    if (parsed == null || parsed.$3) return null;
+    return (parsed.$1, parsed.$2);
+  }
+
+  /// `rowid > / >= / < / <= constant`, returning `(value, inclusive, isUpper)`.
+  (BigInt, bool, bool)? _rowidBound(
       Expr where, CatalogTable table, List<Object?> bound) {
     if (where is! BinaryExpr) return null;
     var op = where.op;
@@ -2245,7 +2285,7 @@ final class SqliteDatabase {
     }
     if (columnExpr is! ColumnExpr ||
         constant == null ||
-        (op != '>' && op != '>=')) {
+        (op != '>' && op != '>=' && op != '<' && op != '<=')) {
       return null;
     }
     final column = columnExpr;
@@ -2278,7 +2318,9 @@ final class SqliteDatabase {
         value >= BigInt.one << 63) {
       return null;
     }
-    return (value, op == '>=');
+    final isUpper = op == '<' || op == '<=';
+    final inclusive = op == '>=' || op == '<=';
+    return (value, inclusive, isUpper);
   }
 
   bool _singleTablePage(SelectStatement statement,
