@@ -1,3 +1,18 @@
+## 0.1.15
+
+Prepared in this tree and not uploaded to pub.dev.
+
+### 1 GB+ paged storage engine and bounded memory
+- Add bounded LRU page cache (`ReadOnlyPager` / `openReadOnlyFile`, default 2,048 pages ≈ 8 MiB) with streaming `-wal` and hot rollback `-journal` overlays — lifting the 64 MiB read limit so multi-gigabyte SQLite files open in milliseconds with bounded RAM.
+- Add `openPagedDatabase` (`MutablePagePager` + `PagedBtreeWriter` + `PagedSqliteDatabase`) for in-place page-level transactions, savepoints, secondary index maintenance, and official SQLite 3.53.1 rollback-journal crash recovery directly on multi-gigabyte files.
+- Add `openReadOnlySqlCipherFile` (`SqlCipherStorage`) for streaming page-by-page SQLCipher 4 decryption without loading the entire encrypted file into memory.
+- Add `queryCursor` streaming API and reverse `BtreeReader.seekTable` support for `O(log N)` forward, backward, and end keyset paging on huge tables.
+
+### Single-row file autocommit performance
+- Add `RowidPageDelta` (`appendDelta`, `replaceDelta`, `deleteDelta`, `clearRootDelta`) and `RollbackJournalPager.commitPageDelta` to diff and write only modified pages on hot single-row autocommits.
+- Refactor `RowidPagePatch._Pages` to a lazy base+dirty page map, add in-place `appendLeafCell`, switch `_Pages.find` to binary search, remove unused `leafCells` copies in `_deletePages`, and unlink emptied non-root leaves onto the freelist without triggering full-tree rebuilds.
+- Verified against pinned SQLite 3.53.1 (`PRAGMA integrity_check = ok` across crash recovery, checkpoints, and ascending/descending/random deletes), Linux x64 AOT (`9.6×`–`19.4×` faster on 10k file separate writes), and real Android `arm64-v8a` phone runs (`1,000` and `10,000` rows vs `sqflite`, plus smooth 1 GB+ browser navigation).
+
 ## 0.1.14
 
 Prepared for pub.dev. This version is not uploaded.

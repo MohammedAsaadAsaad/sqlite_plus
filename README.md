@@ -6,7 +6,7 @@ A SQLite engine in Dart, a typed ORM, and a generator for the mapping. SQL, JSON
 
 ```yaml
 dependencies:
-  sqlite_plus: ^0.1.14
+  sqlite_plus: ^0.1.15
   sqlite_plus_orm: ^0.1.12
   sqlite_plus_arabic: ^0.1.6
   sqlite_plus_vec: ^0.1.6
@@ -320,7 +320,7 @@ package, automatic index creation or default raw recording is introduced.
 ### Embedded job queues
 
 [`sqlite_plus_jobs`](packages/sqlite_plus_jobs) is `0.0.1-dev.1` in this tree.
-It is prepared for pub.dev and is not uploaded. It requires `sqlite_plus` ^0.1.14,
+It is prepared for pub.dev and is not uploaded. It requires `sqlite_plus` ^0.1.15,
 so the engine upload comes first. pub.dev cannot resolve the jobs package until
 that engine version exists.
 
