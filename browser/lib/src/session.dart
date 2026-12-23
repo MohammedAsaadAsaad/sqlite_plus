@@ -1,8 +1,105 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:sqlite_plus/sqlite_plus.dart';
+import 'package:sqlite_plus/sqlite_plus_io.dart';
 
 import 'format.dart';
 import 'index_stats.dart';
+
+abstract interface class _SessionBackend {
+  bool get isReadOnly;
+  bool get isPaged;
+  String? get filePath;
+  Future<QueryResult> query(String sql, [List<Object?> parameters = const []]);
+  Future<QueryResult> browse(String sql, [List<Object?> parameters = const []]);
+  Future<MutationResult> execute(String sql,
+      [List<Object?> parameters = const []]);
+  Uint8List? tryExportImage();
+  Future<void> close();
+}
+
+final class _MutableBackend implements _SessionBackend {
+  _MutableBackend(this.database, {this.filePath});
+  final MutableSqliteDatabase database;
+  @override
+  final String? filePath;
+  @override
+  bool get isReadOnly => false;
+  @override
+  bool get isPaged => false;
+  @override
+  Future<QueryResult> query(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.query(sql, parameters);
+  @override
+  Future<QueryResult> browse(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.browse(sql, parameters);
+  @override
+  Future<MutationResult> execute(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.execute(sql, parameters);
+  @override
+  Uint8List? tryExportImage() => database.exportImage();
+  @override
+  Future<void> close() => database.close();
+}
+
+final class _ReadOnlyFileBackend implements _SessionBackend {
+  _ReadOnlyFileBackend(this.database, this.filePath);
+  final SqliteDatabase database;
+  @override
+  final String filePath;
+  @override
+  bool get isReadOnly => true;
+  @override
+  bool get isPaged => true;
+  @override
+  Future<QueryResult> query(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.query(sql, parameters);
+  @override
+  Future<QueryResult> browse(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.browse(sql, parameters);
+  @override
+  Future<MutationResult> execute(String sql,
+          [List<Object?> parameters = const []]) =>
+      Future.error(const SqlException(
+          'Database is open in paged read-only mode (large file)'));
+  @override
+  Uint8List? tryExportImage() => null;
+  @override
+  Future<void> close() => database.close();
+}
+
+final class _PagedFileBackend implements _SessionBackend {
+  _PagedFileBackend(this.database, this.filePath);
+  final PagedSqliteDatabase database;
+  @override
+  final String filePath;
+  @override
+  bool get isReadOnly => false;
+  @override
+  bool get isPaged => true;
+  @override
+  Future<QueryResult> query(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.query(sql, parameters);
+  @override
+  Future<QueryResult> browse(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.browse(sql, parameters);
+  @override
+  Future<MutationResult> execute(String sql,
+          [List<Object?> parameters = const []]) =>
+      database.execute(sql, parameters);
+  @override
+  Uint8List? tryExportImage() => null;
+  @override
+  Future<void> close() => database.close();
+}
 
 /// One object from `sqlite_schema`.
 class SchemaObject {
@@ -105,16 +202,27 @@ class TableSlice {
     required this.total,
     required this.offset,
     required this.limit,
+    this.hasMore = false,
+    this.hasPrevious = false,
   });
 
   final List<ColumnInfo> columns;
   final List<List<Object?>> rows;
   final bool hasRowid;
 
-  /// `-1` while a full page is still waiting for [BrowserSession.countRows].
+  /// `-1` while a full page is still waiting for [BrowserSession.countRows]
+  /// or when browsing a large paged database without scanning `COUNT(*)`.
   final int total;
+
+  /// 0-based row offset, or `-1` when anchored from the end via keyset paging.
   final int offset;
   final int limit;
+
+  /// True when at least one row exists after this page.
+  final bool hasMore;
+
+  /// True when at least one row exists before this page.
+  final bool hasPrevious;
 
   bool get totalKnown => total >= 0;
 
@@ -216,16 +324,31 @@ class StatementResult {
   }
 }
 
-/// An open sqlite_plus image: schema, pages, SQL, and cell edits.
+/// An open sqlite_plus database: schema, pages, SQL, and cell edits.
+///
+/// Small images open in memory for editing. Large filesystem databases open
+/// page-by-page through [openFile] with bounded LRU cache memory.
 class BrowserSession extends ChangeNotifier {
-  MutableSqliteDatabase? _database;
+  _SessionBackend? _backend;
   Future<void> _tail = Future<void>.value();
 
   /// File name or `Memory`.
   String label = 'Memory';
 
+  /// Filesystem path when opened from disk, or null for memory images.
+  String? filePath;
+
+  /// File size in bytes when opened from disk, or null for memory images.
+  int? fileSizeBytes;
+
   /// A write happened since the last open or save.
   bool dirty = false;
+
+  /// True when the open database is in paged read-only mode.
+  bool get isReadOnly => _backend?.isReadOnly ?? false;
+
+  /// True when the open database streams pages directly from disk.
+  bool get isPaged => _backend?.isPaged ?? false;
 
   /// Known `count(*)` values. A full page leaves this empty until [countRows].
   final Map<String, int> _rowCounts = {};
@@ -233,14 +356,18 @@ class BrowserSession extends ChangeNotifier {
   /// Schema objects, excluding `sqlite_%` names.
   List<SchemaObject> objects = const [];
 
-  /// True after [openEmpty] or [openBytes], until [close].
-  bool get isOpen => _database != null;
+  /// True after [openEmpty], [openBytes], or [openFile], until [close].
+  bool get isOpen => _backend != null;
+
+  /// Default threshold (16 MiB) above which [openFile] streams pages directly
+  /// from disk instead of loading the entire database image into RAM.
+  static const defaultPagedThresholdBytes = 16 * 1024 * 1024;
 
   /// Opens an empty database.
   Future<void> openEmpty() {
     return _enqueue(() async {
       final next = await MutableSqliteDatabase.create();
-      await _adopt(next, 'Memory');
+      await _adopt(_MutableBackend(next), 'Memory');
     });
   }
 
@@ -248,15 +375,73 @@ class BrowserSession extends ChangeNotifier {
   Future<void> openBytes(Uint8List bytes, {required String label}) {
     return _enqueue(() async {
       final next = await MutableSqliteDatabase.fromImage(bytes);
-      await _adopt(next, label);
+      await _adopt(_MutableBackend(next), label, sizeBytes: bytes.length);
     });
   }
 
-  /// Bytes a file can store.
+  /// Opens a database directly from [path].
+  ///
+  /// Files larger than [pagedThresholdBytes] (or when [forcePaged] is true)
+  /// stream pages directly from disk with a bounded LRU cache of
+  /// [maxCachedPages] pages so multi-gigabyte databases open in milliseconds
+  /// with constant RAM. When [pagedWritable] is true, attempts in-place
+  /// transactional page writes via [openPagedDatabase] and falls back to
+  /// [openReadOnlyFile] if the file uses WAL, auto-vacuum, or read-only
+  /// permissions.
+  Future<void> openFile(
+    String path, {
+    String? label,
+    int pagedThresholdBytes = defaultPagedThresholdBytes,
+    int maxCachedPages = 1024,
+    bool forcePaged = false,
+    bool pagedWritable = false,
+  }) {
+    return _enqueue(() async {
+      final file = File(path);
+      final length = file.lengthSync();
+      final leaf = path.split(RegExp(r'[/\\]')).last;
+      final name = (label != null && label.trim().isNotEmpty)
+          ? label.trim()
+          : (leaf.isEmpty ? path : leaf);
+      if (forcePaged || length > pagedThresholdBytes) {
+        if (pagedWritable) {
+          try {
+            final paged = await openPagedDatabase(
+              path,
+              create: false,
+              maxCachedPages: maxCachedPages,
+            );
+            await _adopt(_PagedFileBackend(paged, path), name,
+                sizeBytes: length);
+            return;
+          } on UnsupportedError {
+            // Fall back to read-only paged mode for WAL / auto-vacuum files.
+          } on FileSystemException {
+            // Fall back to read-only paged mode for read-only permissions.
+          }
+        }
+        final reader =
+            await openReadOnlyFile(path, maxCachedPages: maxCachedPages);
+        await _adopt(_ReadOnlyFileBackend(reader, path), name,
+            sizeBytes: length);
+      } else {
+        final bytes = Uint8List.fromList(file.readAsBytesSync());
+        final next = await MutableSqliteDatabase.fromImage(bytes);
+        await _adopt(_MutableBackend(next, filePath: path), name,
+            sizeBytes: length);
+      }
+    });
+  }
+
+  /// Bytes a file can store. Throws [StateError] when open in paged read-only mode.
   Uint8List exportBytes() {
-    final database = _database;
-    if (database == null) throw StateError('No database is open');
-    return database.exportImage();
+    final backend = _backend;
+    if (backend == null) throw StateError('No database is open');
+    final bytes = backend.tryExportImage();
+    if (bytes == null) {
+      throw StateError('Large database is open in paged read-only mode');
+    }
+    return bytes;
   }
 
   /// Clears [dirty] after the bytes are stored.
@@ -334,9 +519,9 @@ class BrowserSession extends ChangeNotifier {
 
   /// One page of [table]. The first value of each row is the rowid when present.
   ///
-  /// The read uses [MutableSqliteDatabase.browse], so a full page stops after
-  /// that window. [TableSlice.total] is `-1` until the page is short or
-  /// [countRows] has run. The count is kept until the next write.
+  /// Pass [afterRowid], [beforeRowid], or [fromEnd] for O(log N) keyset paging
+  /// on unfiltered, default-order rowid tables (essential for multi-gigabyte
+  /// tables). Otherwise [offset] uses `browse` bounded by `LIMIT/OFFSET`.
   Future<TableSlice> slice(
     String table, {
     int offset = 0,
@@ -344,6 +529,9 @@ class BrowserSession extends ChangeNotifier {
     String? orderBy,
     bool ascending = true,
     Map<String, String> contains = const {},
+    BigInt? afterRowid,
+    BigInt? beforeRowid,
+    bool fromEnd = false,
   }) {
     return _enqueue(() async {
       final database = _required();
@@ -358,25 +546,112 @@ class BrowserSession extends ChangeNotifier {
         ascending: ascending,
       );
       final key = _countKey(table, query);
+      final plainOrder = query.where.isEmpty && query.order.isEmpty;
       QueryResult page;
       var hasRowid = true;
-      try {
-        page = await database.browse(
-          'SELECT rowid AS _browser_rowid, * FROM $quoted'
-          '${query.where}${query.order} LIMIT ? OFFSET ?',
-          [...query.args, window, offset],
-        );
-      } on SqlException {
-        hasRowid = false;
-        page = await database.browse(
-          'SELECT * FROM $quoted${query.where}${query.order} LIMIT ? OFFSET ?',
-          [...query.args, window, offset],
+      var reversed = false;
+
+      if (fromEnd && plainOrder) {
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'ORDER BY rowid DESC LIMIT ?',
+            [window],
+          );
+          reversed = true;
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted LIMIT ? OFFSET ?',
+            [window, offset < 0 ? 0 : offset],
+          );
+        }
+      } else if (beforeRowid != null && plainOrder) {
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'WHERE rowid < ? ORDER BY rowid DESC LIMIT ?',
+            [beforeRowid, window],
+          );
+          reversed = true;
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted LIMIT ? OFFSET ?',
+            [window, offset < 0 ? 0 : offset],
+          );
+        }
+      } else if (afterRowid != null && plainOrder) {
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'WHERE rowid > ? ORDER BY rowid LIMIT ?',
+            [afterRowid, window],
+          );
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted LIMIT ? OFFSET ?',
+            [window, offset < 0 ? 0 : offset],
+          );
+        }
+      } else {
+        final safeOffset = offset < 0 ? 0 : offset;
+        try {
+          page = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted'
+            '${query.where}${query.order} LIMIT ? OFFSET ?',
+            [...query.args, window, safeOffset],
+          );
+        } on SqlException {
+          hasRowid = false;
+          page = await database.browse(
+            'SELECT * FROM $quoted${query.where}${query.order} LIMIT ? OFFSET ?',
+            [...query.args, window, safeOffset],
+          );
+        }
+      }
+
+      if (reversed) {
+        final hasPrev = page.rows.length > limit;
+        var rows = (hasPrev ? page.rows.sublist(0, limit) : page.rows)
+            .reversed
+            .toList();
+        var effectiveOffset = hasPrev ? (fromEnd ? -1 : offset) : 0;
+        var hasNext = !fromEnd;
+        // If stepping backwards reached the start with fewer than a full page,
+        // reload the first full page cleanly from offset 0.
+        if (!fromEnd && !hasPrev && rows.length < limit) {
+          final first = await database.browse(
+            'SELECT rowid AS _browser_rowid, * FROM $quoted '
+            'ORDER BY rowid LIMIT ?',
+            [window],
+          );
+          hasNext = first.rows.length > limit;
+          rows = hasNext ? first.rows.sublist(0, limit) : first.rows;
+          effectiveOffset = 0;
+        }
+        var total = _rowCounts[key];
+        if (!hasPrev && !hasNext) {
+          total = rows.length;
+          _rowCounts[key] = total;
+        }
+        return TableSlice(
+          columns: columns,
+          rows: rows,
+          hasRowid: hasRowid,
+          total: total ?? -1,
+          offset: effectiveOffset,
+          limit: limit,
+          hasMore: hasNext,
+          hasPrevious: hasPrev,
         );
       }
+
       final more = page.rows.length > limit;
       final rows = more ? page.rows.sublist(0, limit) : page.rows;
       var total = _rowCounts[key];
-      if (!more) {
+      if (!more && afterRowid == null && offset >= 0) {
         total = offset + rows.length;
         _rowCounts[key] = total;
       }
@@ -387,6 +662,8 @@ class BrowserSession extends ChangeNotifier {
         total: total ?? -1,
         offset: offset,
         limit: limit,
+        hasMore: more,
+        hasPrevious: afterRowid != null || offset > 0,
       );
     });
   }
@@ -500,12 +777,14 @@ class BrowserSession extends ChangeNotifier {
     });
   }
 
-  /// Releases the image and returns to an empty session.
+  /// Releases the database handle and returns to an empty session.
   Future<void> close() {
     return _enqueue(() async {
-      final previous = _database;
-      _database = null;
+      final previous = _backend;
+      _backend = null;
       label = 'Memory';
+      filePath = null;
+      fileSizeBytes = null;
       dirty = false;
       objects = const [];
       _rowCounts.clear();
@@ -514,10 +793,13 @@ class BrowserSession extends ChangeNotifier {
     });
   }
 
-  Future<void> _adopt(MutableSqliteDatabase next, String nextLabel) async {
-    final previous = _database;
-    _database = next;
+  Future<void> _adopt(_SessionBackend next, String nextLabel,
+      {int? sizeBytes}) async {
+    final previous = _backend;
+    _backend = next;
     label = nextLabel;
+    filePath = next.filePath;
+    fileSizeBytes = sizeBytes;
     dirty = false;
     _rowCounts.clear();
     await _loadSchema(next);
@@ -526,7 +808,7 @@ class BrowserSession extends ChangeNotifier {
   }
 
   Future<StatementResult> _run(
-    MutableSqliteDatabase database,
+    _SessionBackend database,
     String text, {
     int offset = 0,
   }) async {
@@ -553,7 +835,7 @@ class BrowserSession extends ChangeNotifier {
   }
 
   Future<StatementResult> _limitedPage(
-    MutableSqliteDatabase database,
+    _SessionBackend database,
     String text,
     int offset,
   ) async {
@@ -593,19 +875,17 @@ class BrowserSession extends ChangeNotifier {
     return text;
   }
 
-  Future<StatementResult> _query(
-      MutableSqliteDatabase database, String text) async {
+  Future<StatementResult> _query(_SessionBackend database, String text) async {
     final result = await database.query(text);
     return StatementResult.query(result.columns, result.rows);
   }
 
-  Future<StatementResult> _write(
-      MutableSqliteDatabase database, String text) async {
+  Future<StatementResult> _write(_SessionBackend database, String text) async {
     final result = await database.execute(text);
     return StatementResult.write(result.changes, result.lastInsertRowid);
   }
 
-  Future<void> _loadSchema(MutableSqliteDatabase database) async {
+  Future<void> _loadSchema(_SessionBackend database) async {
     final result = await database.query(
       'SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema '
       "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
@@ -652,9 +932,10 @@ class BrowserSession extends ChangeNotifier {
       filled.add(object);
     }
     Uint8List? image;
-    if (filled.any((object) => object.type == 'index')) {
+    if (!database.isReadOnly &&
+        filled.any((object) => object.type == 'index')) {
       try {
-        image = database.exportImage();
+        image = database.tryExportImage();
       } on Object {
         image = null;
       }
@@ -712,7 +993,7 @@ class BrowserSession extends ChangeNotifier {
   }
 
   Future<List<ColumnInfo>> _columns(
-      MutableSqliteDatabase database, String table) async {
+      _SessionBackend database, String table) async {
     final QueryResult result;
     try {
       result = await database.query(
@@ -735,7 +1016,7 @@ class BrowserSession extends ChangeNotifier {
   }
 
   Future<List<ForeignKeyInfo>> _foreignKeys(
-      MutableSqliteDatabase database, String table) async {
+      _SessionBackend database, String table) async {
     try {
       final result = await database.query(
         'PRAGMA foreign_key_list(${pragmaIdent(table)})',
@@ -758,7 +1039,7 @@ class BrowserSession extends ChangeNotifier {
   }
 
   Future<void> _readIndexes(
-    MutableSqliteDatabase database,
+    _SessionBackend database,
     String table,
     Map<String, ({bool unique, List<String> columns})> into,
   ) async {
@@ -791,8 +1072,8 @@ class BrowserSession extends ChangeNotifier {
     }
   }
 
-  MutableSqliteDatabase _required() {
-    final database = _database;
+  _SessionBackend _required() {
+    final database = _backend;
     if (database == null) throw StateError('No database is open');
     return database;
   }

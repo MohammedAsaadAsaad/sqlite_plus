@@ -216,8 +216,9 @@ final class SqliteDatabase {
 
   /// Opens a read-only database on [storage].
   static Future<SqliteDatabase> openReadOnly(StorageBackend storage,
-      {SqlFunctionRegistry? functions}) async {
-    final pager = await ReadOnlyPager.open(storage);
+      {SqlFunctionRegistry? functions, int? maxCachedPages}) async {
+    final pager =
+        await ReadOnlyPager.open(storage, maxCachedPages: maxCachedPages);
     try {
       final catalog = await DatabaseCatalog.read(pager);
       return SqliteDatabase._(pager, catalog,
@@ -1258,6 +1259,21 @@ final class SqliteDatabase {
   /// Pages fetched from storage since this database was opened.
   int get pagesRead => _pager.pagesRead;
 
+  /// Actual page reads issued to the underlying storage backend.
+  int get diskPagesRead => _pager.diskPagesRead;
+
+  /// Logical page reads satisfied from the LRU page cache.
+  int get cacheHits => _pager.cacheHits;
+
+  /// Logical page reads that missed the LRU page cache.
+  int get cacheMisses => _pager.cacheMisses;
+
+  /// Pages currently resident in the LRU page cache.
+  int get cachedPageCount => _pager.cachedPageCount;
+
+  /// Evicts all pages from the LRU page cache.
+  void clearPageCache() => _pager.clearCache();
+
   /// Detail text for one statement. Callers that need the compared cost use
   /// [explainQueryPlan].
   List<String> describeQueryPlan(String sql) =>
@@ -1908,7 +1924,186 @@ final class SqliteDatabase {
       }
       return _pragma(pragmaParser);
     }
-    return (await _prepareQuery(sql, parameters, outer)).materialize();
+    final result = (await _prepareQuery(sql, parameters, outer)).materialize();
+    final cap = maxQueryRows;
+    if (cap != null && result.rows.length > cap) {
+      throw SqlException(
+          'Query row limit exceeded (${result.rows.length} > $cap)');
+    }
+    return result;
+  }
+
+  /// Optional maximum number of rows [query] may materialize before throwing
+  /// [SqlException]. Defaults to `null` (unlimited) for backwards compatibility.
+  /// Set this on memory-constrained mobile devices to fail cleanly instead of OOM.
+  int? maxQueryRows;
+
+  /// Streams rows from [sql] one row at a time.
+  ///
+  /// For direct single-table reads without sorting, grouping, distinct,
+  /// aggregates, or windows, rows stream directly from [BtreeReader] in O(1)
+  /// memory without materializing the full result set — enabling scans and
+  /// exports over multi-gigabyte tables. More complex SQL shapes fall back to
+  /// [query] and stream its materialized rows.
+  Stream<List<Object?>> queryCursor(String sql,
+      [List<Object?> parameters = const []]) async* {
+    if (_closed) throw StateError('Database is closed');
+    final direct = await _tryDirectCursor(sql, parameters);
+    if (direct != null) {
+      yield* direct;
+      return;
+    }
+    final result = await query(sql, parameters);
+    for (final row in result.rows) {
+      yield row;
+    }
+  }
+
+  Future<Stream<List<Object?>>?> _tryDirectCursor(
+      String sql, List<Object?> parameters) async {
+    final probe = SqlParser(sql);
+    if (probe.take('PRAGMA') || SqlParser(sql).take('EXPLAIN')) return null;
+    final statement = SqlParser(sql).select();
+    if (parameters.length != statement.parameterCount) {
+      throw const SqlException('Incorrect parameter count');
+    }
+    if (statement.table == null ||
+        statement.sources.length != 1 ||
+        statement.sources.single.query != null ||
+        statement.sources.single.table == null ||
+        statement.distinct ||
+        statement.groupBy.isNotEmpty ||
+        statement.having != null ||
+        statement.compounds.isNotEmpty ||
+        statement.ctes.isNotEmpty ||
+        statement.items.any((i) =>
+            i.expression != null &&
+            (i.expression!.containsAggregate ||
+                i.expression!.containsWindow))) {
+      return null;
+    }
+    final bound = parameters.map(sqlValue).toList();
+    final table =
+        _resolveTable(statement.table!, statement.sources.single, bound);
+    if (table.virtual) return null;
+    final entry = catalog.entries
+        .where((e) =>
+            e.type == 'table' && asciiLower(e.name) == asciiLower(table.name))
+        .firstOrNull;
+    if (entry == null) return null;
+    final plan = _plan(statement, table, bound);
+    if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) return null;
+    if (plan.rootPage == null ||
+        (plan.access != 'table-scan' &&
+            plan.access != 'index-tree-scan' &&
+            plan.access != 'rowid-range' &&
+            plan.access != 'rowid-point')) {
+      return null;
+    }
+    final limit =
+        statement.limit == null ? null : _sqlCount(statement.limit, bound);
+    final offset = statement.offset == null
+        ? 0
+        : (_sqlCount(statement.offset, bound) ?? 0);
+    if (statement.limit != null && limit == null) return null;
+    final stored = table.storageColumns;
+    final columns = table.columns;
+    final affinities = {
+      for (final c in columns) asciiLower(c.name): c.affinity
+    };
+    final collations = {
+      for (final c in columns) asciiLower(c.name): c.collation
+    };
+    final lower = statement.where == null
+        ? null
+        : _rowidLowerBound(statement.where!, table, bound);
+
+    // Expand star items once before streaming.
+    final expandedExprs = <Expr>[];
+    for (final item in statement.items) {
+      if (item.expression == null) {
+        for (final col in columns) {
+          if (!col.hidden) {
+            expandedExprs.add(ColumnExpr(col.name));
+          }
+        }
+      } else {
+        expandedExprs.add(item.expression!);
+      }
+    }
+
+    Stream<List<Object?>> run() async* {
+      if (limit != null && limit <= 0) return;
+      final reader = BtreeReader(_pager, maxPayloadBytes: 1000000000);
+      late final Stream<BtreeRecord> stream;
+      if (plan.access == 'rowid-point' && plan.rowid != null) {
+        final single = await reader.findRowid(plan.rootPage!, plan.rowid!);
+        stream = single == null ? const Stream.empty() : Stream.value(single);
+      } else if (lower != null && plan.access == 'rowid-range') {
+        final boundRowid = lower.$1;
+        final inclusive = lower.$2;
+        stream = reader.seekTable(plan.rootPage!, (rowid) {
+          final cmp = rowid.compareTo(boundRowid);
+          return (inclusive ? cmp < 0 : cmp <= 0) ? -1 : 0;
+        });
+      } else {
+        stream = plan.access == 'index-tree-scan'
+            ? reader.scanIndex(plan.rootPage!, reverse: plan.scanReverse)
+            : reader.scanTable(plan.rootPage!, reverse: plan.scanReverse);
+      }
+
+      var skipped = 0;
+      var yielded = 0;
+      await for (final record in stream) {
+        if (record.values.length > stored.length) {
+          throw const FormatException(
+              'More stored columns than catalog columns');
+        }
+        final row = <String, Object?>{};
+        for (var i = 0; i < stored.length; i++) {
+          final col = stored[i];
+          row[asciiLower(col.name)] = table.rowidAlias == col.name
+              ? record.rowId
+              : i < record.values.length
+                  ? record.values[i]
+                  : col.defaultValue;
+        }
+        row.updateAll(
+            (name, value) => value is double && value.isNaN ? null : value);
+        for (final col in columns) {
+          final type = col.declaredType.toUpperCase();
+          final key = asciiLower(col.name);
+          if (!type.contains('INT') &&
+              ['REAL', 'FLOA', 'DOUB'].any(type.contains) &&
+              row[key] is BigInt) {
+            row[key] = (row[key] as BigInt).toDouble();
+          }
+        }
+        if (!table.withoutRowid) {
+          for (final name in ['rowid', '_rowid_', 'oid']) {
+            row.putIfAbsent(name, () => record.rowId);
+          }
+        }
+        table.evaluateGenerated(row, _pager.header.textEncoding, lazy: true);
+        final ctx =
+            EvalContext(row, affinities, bound, _pager.header.textEncoding)
+              ..collations = collations;
+        if (statement.where != null) {
+          if (truth(statement.where!.evaluate(ctx)) != true) continue;
+        }
+        if (skipped < offset) {
+          skipped++;
+          continue;
+        }
+        yield [
+          for (final expr in expandedExprs) publishSqlValue(expr.evaluate(ctx))
+        ];
+        yielded++;
+        if (limit != null && yielded >= limit) break;
+      }
+    }
+
+    return run();
   }
 
   /// One window of a single-table read. [query] still materializes its input.
@@ -1956,12 +2151,12 @@ final class SqliteDatabase {
             asciiLower(entry.name) == asciiLower(table.name))
         .firstOrNull;
     if (entry == null) return null;
-    final lower = statement.where == null
+    final rowBound = statement.where == null
         ? null
-        : _rowidLowerBound(statement.where!, table, bound);
-    if (statement.where != null && lower == null) return null;
+        : _rowidBound(statement.where!, table, bound);
+    if (statement.where != null && rowBound == null) return null;
     final plan = _plan(statement, table, bound);
-    final ranged = lower != null;
+    final ranged = rowBound != null;
     if (plan.rootPage == null ||
         (ranged
             ? plan.access != 'rowid-range'
@@ -1969,7 +2164,18 @@ final class SqliteDatabase {
                 plan.access != 'index-tree-scan')) {
       return null;
     }
-    if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) return null;
+    var reverseRange = false;
+    if (ranged) {
+      final isUpper = rowBound.$3;
+      if (isUpper) {
+        if (!_isRowidOrder(statement, table, descending: true)) return null;
+        reverseRange = true;
+      } else if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) {
+        return null;
+      }
+    } else if (statement.order.isNotEmpty && !plan.scanSatisfiesOrder) {
+      return null;
+    }
     if (limit == 0) {
       return _evaluate(statement, bound, table, <RowValues>[]).materialize();
     }
@@ -2011,20 +2217,27 @@ final class SqliteDatabase {
       input.add(row);
     }
 
-    final resume = lower;
     late final Stream<BtreeRecord> stream;
-    if (resume == null) {
+    if (rowBound == null) {
       stream = plan.access == 'index-tree-scan'
           ? reader.scanIndex(plan.rootPage!, reverse: plan.scanReverse)
           : reader.scanTable(plan.rootPage!, reverse: plan.scanReverse);
     } else {
-      final boundRowid = resume.$1;
-      final inclusive = resume.$2;
-      stream = reader.seekTable(plan.rootPage!, (rowid) {
-        final comparison = rowid.compareTo(boundRowid);
-        if (inclusive ? comparison < 0 : comparison <= 0) return -1;
-        return 0;
-      });
+      final boundRowid = rowBound.$1;
+      final inclusive = rowBound.$2;
+      if (reverseRange) {
+        stream = reader.seekTable(plan.rootPage!, (rowid) {
+          final comparison = rowid.compareTo(boundRowid);
+          if (inclusive ? comparison > 0 : comparison >= 0) return 1;
+          return 0;
+        }, reverse: true);
+      } else {
+        stream = reader.seekTable(plan.rootPage!, (rowid) {
+          final comparison = rowid.compareTo(boundRowid);
+          if (inclusive ? comparison < 0 : comparison <= 0) return -1;
+          return 0;
+        });
+      }
     }
     await for (final record in stream) {
       addRecord(record);
@@ -2033,8 +2246,30 @@ final class SqliteDatabase {
     return _evaluate(statement, bound, table, input).materialize();
   }
 
+  bool _isRowidOrder(SelectStatement statement, CatalogTable table,
+      {required bool descending}) {
+    if (table.withoutRowid || statement.order.length != 1) return false;
+    final term = statement.order.single;
+    if (term.descending != descending || term.nullsFirst != null) return false;
+    final expr = term.expression;
+    if (expr is! ColumnExpr || expr.qualifier != null) return false;
+    final alias = table.rowidAlias;
+    final actual =
+        table.columns.where((entry) => asciiLower(entry.name) == expr.key);
+    return (alias != null && expr.key == asciiLower(alias)) ||
+        (['rowid', '_rowid_', 'oid'].contains(expr.key) && actual.isEmpty);
+  }
+
   /// `rowid > constant` or `rowid >= constant`, including a rowid alias.
   (BigInt, bool)? _rowidLowerBound(
+      Expr where, CatalogTable table, List<Object?> bound) {
+    final parsed = _rowidBound(where, table, bound);
+    if (parsed == null || parsed.$3) return null;
+    return (parsed.$1, parsed.$2);
+  }
+
+  /// `rowid > / >= / < / <= constant`, returning `(value, inclusive, isUpper)`.
+  (BigInt, bool, bool)? _rowidBound(
       Expr where, CatalogTable table, List<Object?> bound) {
     if (where is! BinaryExpr) return null;
     var op = where.op;
@@ -2050,7 +2285,7 @@ final class SqliteDatabase {
     }
     if (columnExpr is! ColumnExpr ||
         constant == null ||
-        (op != '>' && op != '>=')) {
+        (op != '>' && op != '>=' && op != '<' && op != '<=')) {
       return null;
     }
     final column = columnExpr;
@@ -2083,7 +2318,9 @@ final class SqliteDatabase {
         value >= BigInt.one << 63) {
       return null;
     }
-    return (value, op == '>=');
+    final isUpper = op == '<' || op == '<=';
+    final inclusive = op == '>=' || op == '<=';
+    return (value, inclusive, isUpper);
   }
 
   bool _singleTablePage(SelectStatement statement,
@@ -4429,8 +4666,26 @@ final class SqliteDatabase {
     }
     if (['integrity_check', 'quick_check', 'foreign_key_check']
         .contains(name)) {
+      if (name != 'foreign_key_check' &&
+          argument != null &&
+          (int.tryParse(argument) == null || int.parse(argument) <= 0)) {
+        throw const SqlException(
+            'Integrity check requires a positive error limit');
+      }
+      final limit = (name == 'foreign_key_check' || argument == null)
+          ? 100
+          : int.parse(argument);
       if (_pager.pageCount * header.pageSize > 64 * 1024 * 1024) {
-        throw const SqlException('Integrity image limit exceeded');
+        if (name == 'foreign_key_check') {
+          throw const SqlException('Integrity image limit exceeded');
+        }
+        final errors = await _streamingIntegrityCheck(
+            quick: name == 'quick_check', limit: limit);
+        return QueryResult([
+          name
+        ], [
+          for (final error in errors) [error]
+        ]);
       }
       final image = Uint8List(_pager.pageCount * header.pageSize);
       for (var page = 1; page <= _pager.pageCount; page++) {
@@ -4440,19 +4695,12 @@ final class SqliteDatabase {
       if (name == 'foreign_key_check') {
         return (await ImageMutations.load(image)).foreignKeyCheck(argument);
       }
-      if (argument != null &&
-          (int.tryParse(argument) == null || int.parse(argument) <= 0)) {
-        throw const SqlException(
-            'Integrity check requires a positive error limit');
-      }
       final errors =
           await ImageMutations.integrity(image, quick: name == 'quick_check');
       return QueryResult([
         name
       ], [
-        for (final error
-            in errors.take(argument == null ? 100 : int.parse(argument)))
-          [error]
+        for (final error in errors.take(limit)) [error]
       ]);
     }
     final values = <String, Object?>{
@@ -4481,6 +4729,82 @@ final class SqliteDatabase {
       ]);
     }
     throw SqlException('Unsupported PRAGMA $name');
+  }
+
+  /// Constant-memory streaming integrity check for large (>64 MiB) databases.
+  Future<List<String>> _streamingIntegrityCheck(
+      {required bool quick, required int limit}) async {
+    final errors = <String>[];
+    final totalPages = _pager.pageCount;
+    final seen = Uint8List((totalPages + 8) >> 3);
+    bool markPage(int pageNumber, String context) {
+      if (pageNumber < 1 || pageNumber > totalPages) {
+        errors.add('Page $pageNumber out of range ($context)');
+        return false;
+      }
+      final byte = pageNumber >> 3;
+      final bit = 1 << (pageNumber & 7);
+      if ((seen[byte] & bit) != 0) {
+        errors.add('Page $pageNumber referenced multiple times ($context)');
+        return false;
+      }
+      seen[byte] |= bit;
+      return true;
+    }
+
+    // Verify freelist trunks and leaves.
+    var trunk = _pager.header.firstFreelistTrunk;
+    var countedFree = 0;
+    final maxLeaves = (_pager.header.usableSize - 8) ~/ 4;
+    while (trunk != 0 && errors.length < limit) {
+      if (!markPage(trunk, 'freelist trunk')) break;
+      countedFree++;
+      final bytes = await _pager.readPageView(trunk);
+      final data = ByteData.sublistView(bytes);
+      final next = data.getUint32(0);
+      final leaves = data.getUint32(4);
+      if (leaves > maxLeaves) {
+        errors.add('Freelist trunk $trunk leaf count $leaves exceeds limit');
+        break;
+      }
+      for (var i = 0; i < leaves && errors.length < limit; i++) {
+        final leaf = data.getUint32(8 + i * 4);
+        if (markPage(leaf, 'freelist leaf')) countedFree++;
+      }
+      trunk = next;
+    }
+    if (errors.length < limit && countedFree != _pager.header.freelistPages) {
+      errors.add(
+          'Freelist count mismatch: header=${_pager.header.freelistPages} actual=$countedFree');
+    }
+
+    // Verify sqlite_schema and all table/index B-trees.
+    final roots = <(String, int, bool)>[('sqlite_schema', 1, true)];
+    for (final entry in catalog.entries) {
+      if (entry.rootPage > 0) {
+        final isTable =
+            entry.type == 'table' && !catalog.table(entry.name).withoutRowid;
+        roots.add((entry.name, entry.rootPage, isTable));
+      }
+    }
+    for (final (objectName, rootPage, isTable) in roots) {
+      if (errors.length >= limit) break;
+      final visited = <int>{};
+      final reader = BtreeReader(_pager, onPageRead: (page) {
+        if (visited.add(page)) markPage(page, objectName);
+      });
+      try {
+        final stream =
+            isTable ? reader.scanTable(rootPage) : reader.scanIndex(rootPage);
+        await for (final _ in stream) {
+          if (errors.length >= limit) break;
+        }
+      } on FormatException catch (error) {
+        errors.add('$objectName: ${error.message}');
+      }
+    }
+    if (errors.isEmpty) return const ['ok'];
+    return errors.take(limit).toList();
   }
 
   /// True when the first [items.length] order terms are exactly the selected

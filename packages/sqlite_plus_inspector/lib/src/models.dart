@@ -270,3 +270,34 @@ final class InspectorPlan {
         'coveredColumns': coveredColumns
       };
 }
+
+/// Optional page-cache and I/O counters for paged or read-only connections.
+final class InspectorPagerStats {
+  const InspectorPagerStats({
+    required this.pagesRead,
+    required this.diskPagesRead,
+    required this.diskPagesWritten,
+    required this.cacheHits,
+    required this.cacheMisses,
+    required this.cachedPageCount,
+    required this.dirtyPageCount,
+  });
+
+  final int pagesRead;
+  final int diskPagesRead;
+  final int diskPagesWritten;
+  final int cacheHits;
+  final int cacheMisses;
+  final int cachedPageCount;
+  final int dirtyPageCount;
+
+  Map<String, Object?> toJson() => {
+        'pagesRead': pagesRead,
+        'diskPagesRead': diskPagesRead,
+        'diskPagesWritten': diskPagesWritten,
+        'cacheHits': cacheHits,
+        'cacheMisses': cacheMisses,
+        'cachedPageCount': cachedPageCount,
+        'dirtyPageCount': dirtyPageCount,
+      };
+}

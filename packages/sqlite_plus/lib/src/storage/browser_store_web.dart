@@ -71,29 +71,52 @@ extension type _Blob(JSObject _) implements JSObject {
 extension type _Writer(JSObject _) implements JSObject {
   external JSPromise<JSAny?> write(JSUint8Array data);
   external JSPromise<JSAny?> close();
+  external JSPromise<JSAny?> abort();
 }
 
 final class _OpfsStore implements BrowserByteStore {
   _OpfsStore(this._root);
   final _DirectoryHandle _root;
 
-  Future<_FileHandle> _handle(String name) async => _FileHandle(
-      await _root.getFileHandle(name, _FileOptions(create: true)).toDart);
+  Future<_FileHandle> _handle(String name, {required bool create}) async =>
+      _FileHandle(
+          await _root.getFileHandle(name, _FileOptions(create: create)).toDart);
 
   @override
   Future<Uint8List?> read(String name) async {
-    final handle = await _handle(name);
+    final _FileHandle handle;
+    try {
+      handle = await _handle(name, create: false);
+    } catch (error) {
+      if (_isNotFoundError(error)) return null;
+      rethrow;
+    }
     final file = _Blob(await handle.getFile().toDart);
     final buffer = await file.arrayBuffer().toDart;
     return buffer.toDart.asUint8List();
   }
 
+  static bool _isNotFoundError(Object error) {
+    final text = '$error';
+    return text.contains('NotFoundError');
+  }
+
   @override
   Future<void> write(String name, Uint8List bytes) async {
-    final handle = await _handle(name);
+    final handle = await _handle(name, create: true);
     final writer = _Writer(await handle.createWritable().toDart);
-    await writer.write(bytes.toJS).toDart;
-    await writer.close().toDart;
+    var closed = false;
+    try {
+      await writer.write(bytes.toJS).toDart;
+      await writer.close().toDart;
+      closed = true;
+    } finally {
+      if (!closed) {
+        try {
+          await writer.abort().toDart;
+        } catch (_) {}
+      }
+    }
   }
 }
 
@@ -120,6 +143,9 @@ extension type _IDBDatabase(JSObject _) implements JSObject {
 
 extension type _IDBTransaction(JSObject _) implements JSObject {
   external JSObject objectStore(String name);
+  external set oncomplete(JSFunction value);
+  external set onerror(JSFunction value);
+  external set onabort(JSFunction value);
 }
 
 extension type _IDBObjectStore(JSObject _) implements JSObject {
@@ -157,13 +183,14 @@ final class _IndexedDbStore implements BrowserByteStore {
   _IndexedDbStore(this._database);
   final _IDBDatabase _database;
 
-  _IDBObjectStore _store(String mode) =>
-      _IDBObjectStore(_IDBTransaction(_database.transaction('files', mode))
-          .objectStore('files'));
+  _IDBTransaction _transaction(String mode) =>
+      _IDBTransaction(_database.transaction('files', mode));
 
   @override
   Future<Uint8List?> read(String name) async {
-    final result = await _awaitRequest(_store('readonly').get(name));
+    final store =
+        _IDBObjectStore(_transaction('readonly').objectStore('files'));
+    final result = await _awaitRequest(store.get(name));
     if (result == null) return null;
     if (result.isA<JSUint8Array>()) return (result as JSUint8Array).toDart;
     if (result.isA<JSArrayBuffer>()) {
@@ -174,6 +201,23 @@ final class _IndexedDbStore implements BrowserByteStore {
 
   @override
   Future<void> write(String name, Uint8List bytes) async {
-    await _awaitRequest(_store('readwrite').put(bytes.toJS, name));
+    final tx = _transaction('readwrite');
+    final completer = Completer<void>();
+    tx.oncomplete = ((JSAny? _) {
+      if (!completer.isCompleted) completer.complete();
+    }).toJS;
+    tx.onerror = ((JSAny? _) {
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('IndexedDB transaction failed'));
+      }
+    }).toJS;
+    tx.onabort = ((JSAny? _) {
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('IndexedDB transaction aborted'));
+      }
+    }).toJS;
+    final store = _IDBObjectStore(tx.objectStore('files'));
+    store.put(bytes.toJS, name);
+    await completer.future;
   }
 }

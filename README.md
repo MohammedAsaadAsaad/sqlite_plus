@@ -6,7 +6,7 @@ A SQLite engine in Dart, a typed ORM, and a generator for the mapping. SQL, JSON
 
 ```yaml
 dependencies:
-  sqlite_plus: ^0.1.14
+  sqlite_plus: ^0.1.15
   sqlite_plus_orm: ^0.1.12
   sqlite_plus_arabic: ^0.1.6
   sqlite_plus_vec: ^0.1.6
@@ -103,25 +103,54 @@ That scans `lib/` for every public `@DbEntity`, writes each `name.orm.g.dart`, a
 
 ## Speed
 
-1,000 rows on Linux, release build. The same SQL, and every checksum matched. Each bar is measured time.
+Measured with [`examples/compare`](examples/compare) (`arm64-v8a` release APK on a real Android phone) running the exact same SQL against native Android SQLite (`sqflite`) in both **Memory** and **File** modes. Every row count, `SUM(n)`, and hit count matched 100%.
 
-![Memory, 1,000 rows. Bar length is measured time.](packages/sqlite_plus/doc/bench-time.png)
+### Android `arm64-v8a` — 10,000 rows (real phone)
 
-| Operation | native | sqlite_plus | faster |
-|---|---:|---:|---:|
-| Separate insert | 1.896 s | 7.5 ms | 253× |
-| Transaction insert | 1.841 s | 7.0 ms | 263× |
-| Separate update | 1.853 s | 20.1 ms | 92× |
-| Bulk update | 1.8 ms | 71 µs | 25× |
-| Search | 1.864 s | 17.4 ms | 107× |
-| Point lookup | 1.995 s | 25.4 ms | 79× |
-| VACUUM | 2.2 ms | 77 µs | 29× |
-| Separate delete | 1.777 s | 13.2 ms | 135× |
-| Delete all | 1.4 ms | 159 µs | 8.8× |
+| Operation | Memory: native | Memory: `sqlite_plus` | Ratio | File: native | File: `sqlite_plus` | Ratio (CPU native → `sqlite_plus`) |
+|---|---:|---:|---:|---:|---:|---|
+| Separate insert | 821.8 ms | **40.8 ms** | **0.05** (20×) | 1.416 s | 1.433 s | 1.01 (`1.17 s` → **`780 ms`**) |
+| Transaction insert | 623.9 ms | **36.9 ms** | **0.06** (17×) | 723.9 ms | **81.0 ms** | **0.11** (8.9×, `770 ms` → **`110 ms`**) |
+| Separate update | 779.5 ms | **69.0 ms** | **0.09** (11×) | 1.457 s | **1.354 s** | **0.93** (`1.21 s` → **`790 ms`**) |
+| Bulk update | 2.2 ms | **29 µs** | **0.01** (76×) | 3.3 ms | **237 µs** | **0.07** (14×) |
+| Search (indexed) | 829.7 ms | **60.0 ms** | **0.07** (14×) | 963.5 ms | **62.0 ms** | **0.06** (15.5×, `1.13 s` → **`110 ms`**) |
+| Point lookup | 841.4 ms | **73.4 ms** | **0.09** (11×) | 938.6 ms | **56.9 ms** | **0.06** (16.5×, `1.10 s` → **`80 ms`**) |
+| `VACUUM` | 1.3 ms | **6 µs** | **0.00** (217×) | 2.7 ms | **8 µs** | **0.00** (338×) |
+| Separate delete | 744.2 ms | **169.7 ms** | **0.23** (4.4×) | 1.488 s | **1.448 s** | **0.97** (`1.25 s` → **`1.05 s`**) |
+| Delete all | **171 µs** | 2.3 ms | 13.32 | 541 µs | **288 µs** | **0.53** (1.9×) |
 
-On a file, search was 142×, a point lookup 104×, and `VACUUM` 175×.
+### Android `arm64-v8a` — 1,000 rows (real phone)
 
-![File, 1,000 rows. Bar length is measured time.](packages/sqlite_plus/doc/bench-file.png)
+| Operation | Memory: native | Memory: `sqlite_plus` | Ratio | File: native | File: `sqlite_plus` | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| Separate insert | 100.5 ms | **4.0 ms** | **0.04** | 261.8 ms | **110.2 ms** | **0.42** |
+| Transaction insert | 77.6 ms | **5.2 ms** | **0.07** | 78.9 ms | **12.2 ms** | **0.15** |
+| Separate update | 84.7 ms | **8.4 ms** | **0.10** | 166.7 ms | **118.1 ms** | **0.71** |
+| Bulk update | 424 µs | **26 µs** | **0.06** | 876 µs | **282 µs** | **0.32** |
+| Search (indexed) | 83.5 ms | **5.1 ms** | **0.06** | 109.5 ms | **5.1 ms** | **0.05** |
+| Point lookup | 86.9 ms | **8.8 ms** | **0.10** | 107.0 ms | **7.8 ms** | **0.07** |
+| `VACUUM` | 3.0 ms | **9 µs** | **0.00** | 721 µs | **9 µs** | **0.01** |
+| Separate delete | 82.5 ms | **6.4 ms** | **0.08** | 154.5 ms | **111.5 ms** | **0.72** |
+| Delete all | **210 µs** | 2.0 ms | 9.53 | 420 µs | **252 µs** | **0.60** |
+
+*Notes: Ratio is `sqlite_plus / native` (lower is faster). In `File` mode, `sqlite_plus` commits each autocommit statement via a synced single-row page-delta redo log (`RollbackJournalPager.commitPageDelta`) and checkpoints on close or at 16 MiB, so pre-close file sizes include the redo log (`1.05 MB` after 10k separate inserts, `5.26 MB` after 10k ascending separate deletes). Full logs and earlier baselines are in [`examples/compare/README.md`](examples/compare/README.md) and [`benchmark_results/paged_engine/README.md`](benchmark_results/paged_engine/README.md).*
+
+### Large files (1 GB+ with bounded RAM)
+
+`openReadOnlyFile` streams pages directly from disk through a bounded LRU page cache (default 2,048 pages ≈ 8 MiB) with page-level `-wal` and hot `-journal` overlays — no 64 MiB cap and no full-file load. `openPagedDatabase` provides in-place page-level transactions, savepoints, secondary index maintenance, and official SQLite 3.53.1 rollback-journal crash recovery directly on multi-gigabyte files. `openReadOnlySqlCipherFile` streams encrypted SQLCipher 4 files page-by-page. The Flutter [`browser`](browser) app uses paged mode with `O(log N)` keyset paging (skipping automatic `COUNT(*)` on large paged files) and has been verified navigating 1 GB+ databases smoothly on Android `arm64-v8a`.
+
+On Linux x64 AOT against a real **1.018 GiB** (266,871-page) SQLite 3.53.1 database (`maxCachedPages: 1024`):
+
+| Workload (1.018 GiB file) | Time | Disk I/O | Peak RSS | Verification |
+|---|---:|---:|---:|---|
+| `openReadOnlyFile` | **1.33 ms** | 1 page read | — | Schema load 0.64 ms |
+| Keyset browse (start / mid / end, 50 rows) | **15.9 / 13.0 / 14.0 ms** | B-tree descent | — | Exact rowids & tags |
+| Point lookup (cold / warm) | **1.90 ms / 0.30 ms** | 2 / **0** pages | — | Exact match |
+| Secondary index seek | **4.44 ms** | 3 pages read | — | Exact match |
+| Pending `-wal` overlay open + 4 lookups | **2.66 ms** | 11 pages read | **11.45 MiB** | Pending WAL rows visible |
+| In-place `openPagedDatabase` (`UPDATE` + `INSERT` + `DELETE`) | **27.26 ms** | 14 read / 9 written | **11.66 MiB** | SQLite 3.53.1 `PRAGMA quick_check = ok` |
+
+Full paired AOT medians (including 1.08×–6.06× read speedups and 9.6×–19.4× single-row file write speedups) and reproduction commands are in [`benchmark_results/paged_engine/README.md`](benchmark_results/paged_engine/README.md).
 
 ## SQL
 
@@ -172,8 +201,10 @@ The package pages are [sqlite_plus](https://pub.dev/packages/sqlite_plus), [sqli
 | [`sqlite_plus_changes`](packages/sqlite_plus_changes) · [pub.dev](https://pub.dev/packages/sqlite_plus_changes) | A key log of inserts, updates, and deletes, with a durable consumer checkpoint |
 | [`sqlite_plus_sync`](packages/sqlite_plus_sync) · [pub.dev](https://pub.dev/packages/sqlite_plus_sync) | An explicit push and pull, with a durable outbox and stored conflicts |
 | [`sqlite_plus_reactive`](packages/sqlite_plus_reactive) · [pub.dev](https://pub.dev/packages/sqlite_plus_reactive) | `watch` on the current rows, shared by every listener of the same query |
-| [`sqlite_plus_inspector`](packages/sqlite_plus_inspector) · [pub.dev](https://pub.dev/packages/sqlite_plus_inspector) | In-memory timing of the SQL you send through its wrapper |
-| [`browser`](browser) | Flutter browser for a database image on phone and desktop |
+| [`sqlite_plus_inspector`](packages/sqlite_plus_inspector) · [pub.dev](https://pub.dev/packages/sqlite_plus_inspector) | In-memory timing, query plans, diagnostics, and optional pager cache stats |
+| [`sqlite_plus_branch`](packages/sqlite_plus_branch) | Isolated database branches, three-way diffs, and atomic merge receipts (unreleased) |
+| [`sqlite_plus_jobs`](packages/sqlite_plus_jobs) | Embedded durable job queues with leases, retries, and atomic enqueue (unreleased) |
+| [`browser`](browser) | Flutter browser supporting both small in-memory images and 1 GB+ paged files on phone and desktop |
 
 | You want | Command |
 |---|---|
@@ -289,7 +320,7 @@ package, automatic index creation or default raw recording is introduced.
 ### Embedded job queues
 
 [`sqlite_plus_jobs`](packages/sqlite_plus_jobs) is `0.0.1-dev.1` in this tree.
-It is prepared for pub.dev and is not uploaded. It requires `sqlite_plus` ^0.1.14,
+It is prepared for pub.dev and is not uploaded. It requires `sqlite_plus` ^0.1.15,
 so the engine upload comes first. pub.dev cannot resolve the jobs package until
 that engine version exists.
 

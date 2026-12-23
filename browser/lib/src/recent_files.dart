@@ -130,6 +130,50 @@ class RecentStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Remembers a filesystem path without copying its bytes (safe for 1 GB+ files).
+  Future<void> rememberPath({
+    required String name,
+    required String path,
+  }) async {
+    await load();
+    final clean = name.trim().isEmpty ? 'database.sqlite' : name.trim();
+    final key = _key(path, clean);
+    final next = RecentFile(
+      name: clean,
+      opened: DateTime.now().toUtc(),
+      copyPath: '',
+      location: path,
+    );
+    final kept = [
+      next,
+      for (final file in files)
+        if (_key(file.location, file.name) != key) file,
+    ];
+    final removed = kept.length > 12 ? kept.sublist(12) : const <RecentFile>[];
+    files = kept.take(12).toList();
+    for (final dropped in removed) {
+      await _deleteCopy(dropped);
+    }
+    await _save();
+    notifyListeners();
+  }
+
+  /// Returns a direct readable filesystem path for [file] when available,
+  /// allowing paged open without loading the full file into memory.
+  String? readablePath(RecentFile file) {
+    final location = file.location;
+    if (location != null &&
+        location.isNotEmpty &&
+        !location.startsWith('content:') &&
+        File(location).existsSync()) {
+      return location;
+    }
+    if (file.copyPath.isNotEmpty && File(file.copyPath).existsSync()) {
+      return file.copyPath;
+    }
+    return null;
+  }
+
   Future<void> forget(RecentFile file) async {
     await load();
     files = [

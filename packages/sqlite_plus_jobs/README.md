@@ -6,12 +6,12 @@ ORM dependency, automatic polling or OS background service.
 
 ```yaml
 dependencies:
-  sqlite_plus: ^0.1.14
+  sqlite_plus: ^0.1.15
   sqlite_plus_jobs: ^0.0.1-dev.1
 ```
 
 This is pre-release `0.0.1-dev.1`. It is prepared for pub.dev and is not uploaded.
-It requires `sqlite_plus` ^0.1.14, which is also not uploaded. Upload the engine
+It requires `sqlite_plus` ^0.1.15, which is also not uploaded. Upload the engine
 first. pub.dev cannot resolve this package until that version exists.
 
 ## Start with an application record and its job
@@ -238,6 +238,6 @@ independent-process coordination, browser or device performance, OS background
 execution, or million-row scalability. The production runtime remains pure Dart.
 Native SQLite is a development oracle.
 
-The measured behavior requires `sqlite_plus` ^0.1.14. That engine version is
+The measured behavior requires `sqlite_plus` ^0.1.15. That engine version is
 prepared in this workspace and is not on pub.dev yet. Upload it before this
 package. Older published engine builds are not the version these results describe.

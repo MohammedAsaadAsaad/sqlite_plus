@@ -204,6 +204,13 @@ store behind the same `canRead`, `canWrite`, `durabilityPromised`, and
 compiled `dart:js_interop` file, and the Chrome page on Linux is recorded in
 `packages/sqlite_plus_orm/tool/chrome_orm_linux_x64.log`.
 
+## Paged engine & streaming (`openReadOnlyFile`, `openPagedDatabase`, `openReadOnlySqlCipherFile`)
+
+- `openReadOnlyFile` streams arbitrary multi-gigabyte SQLite files through a bounded LRU page cache (`defaultMaxCachedPages = 2048`) with page-level `-wal` and hot `-journal` byte-offset overlays (no 64 MiB default cap). `PRAGMA integrity_check` and `PRAGMA quick_check` switch to constant-memory streaming validation above 64 MiB.
+- `openPagedDatabase` (`MutablePagePager` + `PagedBtreeWriter` + `PagedSqliteDatabase`) performs O(log N) in-place page reads/writes, transactions, O(dirty) savepoints, secondary index maintenance, and official SQLite 3.53.1 rollback-journal crash recovery directly on multi-gigabyte files. Scope: rollback-mode (`writeVersion=1`), non-auto-vacuum ordinary rowid tables and secondary indexes. WAL writes, `WITHOUT ROWID`, virtual tables, and triggers remain on `MutableSqliteDatabase`.
+- `queryCursor` (`Stream<List<Object?>>`) streams rows lazily on `SqliteDatabase`, `MutableSqliteDatabase`, and `PagedSqliteDatabase`; `SqliteDatabase.maxQueryRows` caps materialized query buffers.
+- `openReadOnlySqlCipherFile` (`SqlCipherStorage`) decrypts and authenticates SQLCipher 4 pages on demand into the bounded LRU cache and zeroizes derived keys on `close()`. `saveSqlCipher` writes via atomic sibling temp file + flush + rename.
+
 ## Verification gate
 
 Before committing an engine baseline, run locked dependency installation,

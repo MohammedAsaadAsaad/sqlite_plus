@@ -355,10 +355,17 @@ class _DataPaneState extends State<DataPane> {
   }
 
   Widget _pager() {
-    final start = slice.rows.isEmpty ? slice.offset : slice.offset + 1;
-    final end = slice.offset + slice.rows.length;
-    final range =
-        slice.totalKnown ? '$start–$end of ${slice.total}' : '$start–$end';
+    final String range;
+    if (slice.offset < 0) {
+      range = slice.hasMore
+          ? 'Rows (${slice.rows.length})'
+          : 'End (${slice.rows.length})';
+    } else {
+      final start = slice.rows.isEmpty ? slice.offset : slice.offset + 1;
+      final end = slice.offset + slice.rows.length;
+      range =
+          slice.totalKnown ? '$start–$end of ${slice.total}' : '$start–$end';
+    }
     return Material(
       color: Colors.white,
       child: Padding(

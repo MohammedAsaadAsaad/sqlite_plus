@@ -4,6 +4,37 @@ import '../format/database_header.dart';
 import '../format/record_codec.dart';
 import '../format/record_encoder.dart';
 
+/// Minimal changed-page delta produced by [RowidPagePatch] without allocating a
+/// full database image copy.
+final class RowidPageDelta {
+  const RowidPageDelta(this.changedPages, this.pageCount);
+
+  /// 1-based page number -> complete modified page bytes.
+  final Map<int, Uint8List> changedPages;
+
+  /// Resulting database page count after applying [changedPages].
+  final int pageCount;
+
+  /// Applies this delta onto [base] in place when the page count is unchanged,
+  /// or returns a resized buffer containing all untouched pages plus [changedPages].
+  Uint8List applyTo(Uint8List base, int pageSize) {
+    final targetLength = pageCount * pageSize;
+    final Uint8List target;
+    if (base.length == targetLength) {
+      target = base;
+    } else {
+      target = Uint8List(targetLength);
+      final copyLen = base.length < targetLength ? base.length : targetLength;
+      target.setRange(0, copyLen, base);
+    }
+    for (final entry in changedPages.entries) {
+      final start = (entry.key - 1) * pageSize;
+      target.setRange(start, start + pageSize, entry.value);
+    }
+    return target;
+  }
+}
+
 /// Right-edge edits of one ordinary rowid table inside an existing image.
 ///
 /// A null result means the caller must rebuild the image. The input bytes are
@@ -164,6 +195,19 @@ abstract final class RowidPagePatch {
   /// Appends [rowId] when it is greater than every key already in the tree.
   static Uint8List? append(
       Uint8List image, int root, BigInt rowId, List<Object?> values) {
+    final pages = _appendPages(image, root, rowId, values);
+    return pages?.assemble();
+  }
+
+  /// Appends [rowId] and returns only the modified pages without copying [image].
+  static RowidPageDelta? appendDelta(
+      Uint8List image, int root, BigInt rowId, List<Object?> values) {
+    final pages = _appendPages(image, root, rowId, values);
+    return pages?.delta();
+  }
+
+  static _Pages? _appendPages(
+      Uint8List image, int root, BigInt rowId, List<Object?> values) {
     if (root < 1 || rowId < -(BigInt.one << 63) || rowId >= BigInt.one << 63) {
       return null;
     }
@@ -171,23 +215,11 @@ abstract final class RowidPagePatch {
     if (pages == null) return null;
     final cell = pages.tableCell(rowId, values);
     if (cell == null) return null;
-    final leaf = pages.rightmost(root);
-    if (leaf == null || !_isLeaf(pages, leaf)) return null;
-    final count = pages.count(leaf);
-    if (count == null) return null;
-    if (count > 0) {
-      final last = pages.cellBounds(leaf, count - 1);
-      if (last == null) return null;
-      final max = _rowid(pages.bytes(leaf), last.start, pages.pageSize);
-      if (max == null || rowId <= max) return null;
-    }
-    final existing = pages.leafCells(leaf);
-    if (existing == null) return null;
-    if (pages.writeLeaf(leaf, [...existing, cell])) {
+    if (_appendRow(pages, root, cell, rowId)) {
       pages.touch();
-      return pages.assemble();
+      return pages;
     }
-    return _splitRight(pages, root, leaf, cell, count);
+    return null;
   }
 
   /// Appends [rowIds] in ascending order when each is past the tree's maximum.
@@ -224,7 +256,7 @@ abstract final class RowidPagePatch {
     final path = <int>[];
     var page = root;
     while (true) {
-      if (path.length > 64 || page < 1 || page > pages.pages.length) {
+      if (path.length > 64 || page < 1 || page > pages.pageCount) {
         return false;
       }
       path.add(page);
@@ -244,10 +276,7 @@ abstract final class RowidPagePatch {
       if (max == null || rowId <= max) return false;
     }
     if (pages.fits(page, cell.length)) {
-      final cells = pages.leafCells(page);
-      if (cells == null) return false;
-      cells.add(cell);
-      return pages.writeLeaf(page, cells);
+      return pages.appendLeafCell(page, cell);
     }
     if (count < 1) return false;
     final fresh = pages.allocate();
@@ -282,8 +311,7 @@ abstract final class RowidPagePatch {
     final saved = Uint8List.fromList(pages.bytes(root));
     final moved = pages.allocate();
     if (moved == null) return false;
-    pages.pages[moved - 1] = saved;
-    pages._copied.add(moved);
+    pages.setPage(moved, saved);
     final separator = pages.interiorCell(moved, key);
     if (separator == null) return false;
     return pages.writeInterior(root, [separator], right);
@@ -291,6 +319,19 @@ abstract final class RowidPagePatch {
 
   /// Replaces the payload of [rowId]. The rowid itself stays in place.
   static Uint8List? replace(
+      Uint8List image, int root, BigInt rowId, List<Object?> values) {
+    final pages = _replacePages(image, root, rowId, values);
+    return pages?.assemble();
+  }
+
+  /// Replaces the payload of [rowId] and returns only modified pages.
+  static RowidPageDelta? replaceDelta(
+      Uint8List image, int root, BigInt rowId, List<Object?> values) {
+    final pages = _replacePages(image, root, rowId, values);
+    return pages?.delta();
+  }
+
+  static _Pages? _replacePages(
       Uint8List image, int root, BigInt rowId, List<Object?> values) {
     if (root < 1) return null;
     final pages = _Pages.tryOpen(image);
@@ -304,46 +345,52 @@ abstract final class RowidPagePatch {
     if (cell.length == bounds.length) {
       pages.cow(found.leaf).setRange(bounds.start, bounds.end, cell);
       pages.touch();
-      return pages.assemble();
+      return pages;
     }
     final cells = pages.leafCells(found.leaf);
     if (cells == null) return null;
     cells[found.index] = cell;
     if (!pages.writeLeaf(found.leaf, cells)) return null;
     pages.touch();
-    return pages.assemble();
+    return pages;
   }
 
-  /// Removes [rowId]. An emptied non-root leaf, or a deleted separator key,
-  /// returns null so the tree can be rebuilt instead of left unbalanced.
+  /// Removes [rowId], unlinking emptied non-root leaves onto the freelist.
   static Uint8List? delete(Uint8List image, int root, BigInt rowId) {
+    final pages = _deletePages(image, root, rowId);
+    return pages?.assemble();
+  }
+
+  /// Removes [rowId] and returns only the modified pages.
+  static RowidPageDelta? deleteDelta(Uint8List image, int root, BigInt rowId) {
+    final pages = _deletePages(image, root, rowId);
+    return pages?.delta();
+  }
+
+  static _Pages? _deletePages(Uint8List image, int root, BigInt rowId) {
     if (root < 1) return null;
     final pages = _Pages.tryOpen(image);
     if (pages == null) return null;
     final found = pages.find(root, rowId);
     if (found == null) return null;
-    if (found.separator == rowId) return null;
-    final cells = pages.leafCells(found.leaf);
-    if (cells == null || found.index >= cells.length) return null;
-    if (cells.length == 1 && found.leaf != root) {
+    final total = pages.count(found.leaf);
+    if (total == null || found.index < 0 || found.index >= total) return null;
+    if (total == 1 && found.leaf != root) {
       if (!pages.unlinkEmpty(root, found.leaf)) return null;
       pages.touch();
-      return pages.assemble();
+      return pages;
     }
-    if (cells.length == 1) {
+    if (total == 1) {
       if (!pages.writeLeaf(found.leaf, const [])) return null;
     } else if (!pages.dropLeafCell(found.leaf, found.index)) {
       return null;
     }
-    cells.removeAt(found.index);
-    if (found.separator == rowId) {
-      final max = _rowid(cells.last, 0, cells.last.length);
-      if (max == null || !pages.replaceSeparator(root, rowId, max)) {
-        return null;
-      }
-    }
+    // In SQLite 3 table B-trees, an interior separator K only requires
+    // left-subtree keys <= K < right-subtree keys, so removing a key from a
+    // non-empty leaf preserves the separator invariant without rewriting
+    // ancestor pages.
     pages.touch();
-    return pages.assemble();
+    return pages;
   }
 
   /// Adds [deltas] into decoded record fields when every leaf can be rewritten
@@ -365,12 +412,23 @@ abstract final class RowidPagePatch {
 
   /// Empties [root] and drops pages past it when no other catalog root uses them.
   static Uint8List? clearRoot(Uint8List image, int root) {
+    final pages = _clearRootPages(image, root);
+    return pages?.assemble();
+  }
+
+  /// Empties [root] and returns only the modified pages plus new page count.
+  static RowidPageDelta? clearRootDelta(Uint8List image, int root) {
+    final pages = _clearRootPages(image, root);
+    return pages?.delta();
+  }
+
+  static _Pages? _clearRootPages(Uint8List image, int root) {
     if (root < 2) return null;
     // Truncation still requires a local single-leaf schema: otherwise schema
     // children/overflow pages beyond this root must not be discarded.
     final roots = _localSchemaRoots(image);
     final pages = _Pages.tryOpen(image);
-    if (roots == null || pages == null || root > pages.pages.length) {
+    if (roots == null || pages == null || root > pages.pageCount) {
       return null;
     }
     for (final other in roots.values) {
@@ -380,17 +438,16 @@ abstract final class RowidPagePatch {
     leaf[0] = 13;
     ByteData.sublistView(leaf)
         .setUint16(5, pages.pageSize == 65536 ? 0 : pages.pageSize);
-    pages.pages[root - 1] = leaf;
-    pages._copied.add(root);
-    if (pages.pages.length > root) {
-      pages.pages.removeRange(root, pages.pages.length);
+    pages.setPage(root, leaf);
+    if (pages.pageCount > root) {
+      pages.truncate(root);
     }
     final header = pages.cow(1);
     final data = ByteData.sublistView(header);
     data.setUint32(32, 0);
     data.setUint32(36, 0);
     pages.touch();
-    return pages.assemble();
+    return pages;
   }
 
   static bool _addInPlace(
@@ -514,38 +571,6 @@ abstract final class RowidPagePatch {
     return true;
   }
 
-  static Uint8List? _splitRight(
-      _Pages pages, int root, int leaf, Uint8List cell, int count) {
-    final fresh = pages.allocate();
-    if (fresh == null || !pages.writeLeaf(fresh, [cell])) return null;
-    final parent = pages.parentOfRightmost(root, leaf);
-    if (parent == null && leaf != root) return null;
-    if (count < 1) return null;
-    final last = pages.cellBounds(leaf, count - 1);
-    if (last == null) return null;
-    final max = _rowid(pages.bytes(leaf), last.start, pages.pageSize);
-    if (max == null) return null;
-    final separator = pages.interiorCell(leaf, max);
-    if (separator == null) return null;
-    if (parent == null) {
-      final old = pages.leafCells(leaf);
-      if (old == null) return null;
-      final left = pages.allocate();
-      if (left == null || !pages.writeLeaf(left, old)) return null;
-      final moved = pages.interiorCell(left, max);
-      if (moved == null || !pages.writeInterior(leaf, [moved], fresh)) {
-        return null;
-      }
-    } else {
-      final cells = pages.interiorCells(parent);
-      if (cells == null) return null;
-      cells.add(separator);
-      if (!pages.writeInterior(parent, cells, fresh)) return null;
-    }
-    pages.touch();
-    return pages.assemble();
-  }
-
   /// Adds empty tables, empty indexes, or rootless schema rows.
   ///
   /// A null result leaves [image] unchanged. Populated trees, overflow schema
@@ -599,8 +624,6 @@ abstract final class RowidPagePatch {
     if (!pages.collectSchema(1, records)) return null;
     return records;
   }
-
-  static bool _isLeaf(_Pages pages, int number) => pages.type(number) == 13;
 
   static List<(int, int)>? _cells(Uint8List page, int number, int pageSize) {
     final start = number == 1 ? 100 : 0;
@@ -688,11 +711,14 @@ final class _Bounds {
 }
 
 final class _Pages {
-  _Pages(this.pages, this.pageSize, this.encoding);
-  final List<Uint8List> pages;
+  _Pages(this._base, this._pageCount, this.pageSize, this.encoding);
+  final Uint8List _base;
+  int _pageCount;
   final int pageSize;
   final int encoding;
-  final Set<int> _copied = {};
+  final Map<int, Uint8List> _dirty = {};
+
+  int get pageCount => _pageCount;
 
   static _Pages? tryOpen(Uint8List image) {
     DatabaseHeader header;
@@ -707,27 +733,38 @@ final class _Pages {
         image.length != header.databaseSize * header.pageSize) {
       return null;
     }
-    final size = header.pageSize;
-    return _Pages([
-      for (var offset = 0; offset < image.length; offset += size)
-        Uint8List.sublistView(image, offset, offset + size)
-    ], size, header.textEncoding);
+    return _Pages(
+        image, header.databaseSize, header.pageSize, header.textEncoding);
   }
 
-  Uint8List bytes(int number) => pages[number - 1];
+  Uint8List bytes(int number) {
+    final dirty = _dirty[number];
+    if (dirty != null) return dirty;
+    final start = (number - 1) * pageSize;
+    return Uint8List.sublistView(_base, start, start + pageSize);
+  }
 
-  Uint8List cow(int number) {
-    if (_copied.add(number)) {
-      pages[number - 1] = Uint8List.fromList(pages[number - 1]);
-    }
-    return pages[number - 1];
+  Uint8List cow(int number) => _dirty.putIfAbsent(number, () {
+        final start = (number - 1) * pageSize;
+        final copy = Uint8List(pageSize);
+        copy.setRange(0, pageSize, _base, start);
+        return copy;
+      });
+
+  void setPage(int number, Uint8List page) {
+    _dirty[number] = page;
+  }
+
+  void truncate(int newCount) {
+    _pageCount = newCount;
+    _dirty.removeWhere((number, _) => number > newCount);
   }
 
   int? allocate() {
-    if (pages.length >= 0x7fffffff) return null;
-    pages.add(Uint8List(pageSize));
-    _copied.add(pages.length);
-    return pages.length;
+    if (_pageCount >= 0x7fffffff) return null;
+    _pageCount++;
+    _dirty[_pageCount] = Uint8List(pageSize);
+    return _pageCount;
   }
 
   bool writeEmpty(int number, int kind) {
@@ -789,23 +826,23 @@ final class _Pages {
   }
 
   int? type(int number) {
-    if (number < 1 || number > pages.length) return null;
+    if (number < 1 || number > _pageCount) return null;
     final start = number == 1 ? 100 : 0;
-    return pages[number - 1][start];
+    return bytes(number)[start];
   }
 
   int? count(int number) {
     final kind = type(number);
     if (kind != 13 && kind != 5) return null;
     final start = number == 1 ? 100 : 0;
-    return ByteData.sublistView(pages[number - 1]).getUint16(start + 3);
+    return ByteData.sublistView(bytes(number)).getUint16(start + 3);
   }
 
   int? rightChild(int number) {
     if (type(number) != 5) return null;
     final start = number == 1 ? 100 : 0;
-    final child = ByteData.sublistView(pages[number - 1]).getUint32(start + 8);
-    if (child < 1 || child > pages.length) return null;
+    final child = ByteData.sublistView(bytes(number)).getUint32(start + 8);
+    if (child < 1 || child > _pageCount) return null;
     return child;
   }
 
@@ -818,9 +855,8 @@ final class _Pages {
       if (kind == 13) return number;
       if (kind != 5) return null;
       final start = number == 1 ? 100 : 0;
-      final child =
-          ByteData.sublistView(pages[number - 1]).getUint32(start + 8);
-      if (child < 1 || child > pages.length) return null;
+      final child = ByteData.sublistView(bytes(number)).getUint32(start + 8);
+      if (child < 1 || child > _pageCount) return null;
       number = child;
     }
   }
@@ -834,8 +870,8 @@ final class _Pages {
       if (type(number) != 5) return null;
       parent = number;
       final start = number == 1 ? 100 : 0;
-      number = ByteData.sublistView(pages[number - 1]).getUint32(start + 8);
-      if (number < 1 || number > pages.length) return null;
+      number = ByteData.sublistView(bytes(number)).getUint32(start + 8);
+      if (number < 1 || number > _pageCount) return null;
     }
     return parent;
   }
@@ -844,31 +880,47 @@ final class _Pages {
     final kind = type(number);
     if (kind != 13 && kind != 5) return false;
     final start = number == 1 ? 100 : 0;
-    final data = ByteData.sublistView(pages[number - 1]);
+    final data = ByteData.sublistView(bytes(number));
     final cells = data.getUint16(start + 3);
     final header = kind == 13 ? 8 : 12;
     final raw = data.getUint16(start + 5);
     final content = raw == 0 ? 65536 : raw;
+    if (content > pageSize) return false;
     final pointerEnd = start + header + 2 * cells;
     return content - pointerEnd >= cellLength + 2;
   }
 
-  bool insertLeaf(int number, int index, Uint8List cell) {
-    final cells = leafCells(number);
-    if (cells == null || index != cells.length) return false;
-    cells.add(cell);
-    return writeLeaf(number, cells);
+  /// Appends [cell] to the end of leaf [number] in place without decoding or
+  /// rewriting existing cells. Caller must verify key > max and [fits].
+  bool appendLeafCell(int number, Uint8List cell) {
+    if (cell.isEmpty || type(number) != 13) return false;
+    final start = number == 1 ? 100 : 0;
+    final page = cow(number);
+    final data = ByteData.sublistView(page);
+    final cells = data.getUint16(start + 3);
+    final raw = data.getUint16(start + 5);
+    final content = raw == 0 ? 65536 : raw;
+    if (content > pageSize) return false;
+    final pointerEnd = start + 8 + 2 * cells;
+    final nextContent = content - cell.length;
+    if (nextContent < pointerEnd + 2) return false;
+    page.setRange(nextContent, content, cell);
+    data.setUint16(pointerEnd, nextContent);
+    data.setUint16(start + 3, cells + 1);
+    data.setUint16(start + 5, nextContent == 65536 ? 0 : nextContent);
+    return true;
   }
 
   _Bounds? cellBounds(int number, int index) {
     final kind = type(number);
     if (kind != 13) return null;
     final start = number == 1 ? 100 : 0;
-    final data = ByteData.sublistView(pages[number - 1]);
+    final page = bytes(number);
+    final data = ByteData.sublistView(page);
     final cells = data.getUint16(start + 3);
     if (index < 0 || index >= cells) return null;
     final offset = data.getUint16(start + 8 + index * 2);
-    final length = _cellLength(pages[number - 1], offset);
+    final length = _cellLength(page, offset);
     if (length == null) return null;
     return _Bounds(offset, offset + length);
   }
@@ -876,7 +928,7 @@ final class _Pages {
   List<Uint8List>? leafCells(int number) {
     final total = count(number);
     if (total == null || type(number) != 13) return null;
-    final page = pages[number - 1];
+    final page = bytes(number);
     final cells = <Uint8List>[];
     for (var i = 0; i < total; i++) {
       final bounds = cellBounds(number, i);
@@ -890,7 +942,7 @@ final class _Pages {
   List<Uint8List>? interiorCells(int number) {
     if (type(number) != 5) return null;
     final start = number == 1 ? 100 : 0;
-    final page = pages[number - 1];
+    final page = bytes(number);
     final data = ByteData.sublistView(page);
     final cells = data.getUint16(start + 3);
     final result = <Uint8List>[];
@@ -906,7 +958,7 @@ final class _Pages {
   List<int>? children(int number) {
     if (type(number) != 5) return null;
     final start = number == 1 ? 100 : 0;
-    final page = pages[number - 1];
+    final page = bytes(number);
     final data = ByteData.sublistView(page);
     final cells = data.getUint16(start + 3);
     final result = <int>[];
@@ -916,7 +968,7 @@ final class _Pages {
       result.add(data.getUint32(offset));
     }
     final right = data.getUint32(start + 8);
-    if (right < 1 || right > pages.length) return null;
+    if (right < 1 || right > _pageCount) return null;
     result.add(right);
     return result;
   }
@@ -929,38 +981,61 @@ final class _Pages {
       if (!seen.add(number)) return null;
       final kind = type(number);
       if (kind == 13) {
-        final total = count(number);
-        if (total == null) return null;
-        final page = pages[number - 1];
-        for (var i = 0; i < total; i++) {
-          final bounds = cellBounds(number, i);
-          if (bounds == null) return null;
-          final rowid = RowidPagePatch._rowid(page, bounds.start, pageSize);
+        final start = number == 1 ? 100 : 0;
+        final page = bytes(number);
+        final data = ByteData.sublistView(page);
+        final total = data.getUint16(start + 3);
+        var lo = 0;
+        var hi = total - 1;
+        while (lo <= hi) {
+          final mid = (lo + hi) >> 1;
+          final offset = data.getUint16(start + 8 + mid * 2);
+          final rowid = RowidPagePatch._rowid(page, offset, pageSize);
           if (rowid == null) return null;
-          if (rowid == key) return _Found(number, i, separator);
+          if (rowid == key) {
+            if (_cellLength(page, offset) == null) return null;
+            return _Found(number, mid, separator);
+          }
+          if (rowid < key) {
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
         }
         return null;
       }
       if (kind != 5) return null;
       final start = number == 1 ? 100 : 0;
-      final page = pages[number - 1];
+      final page = bytes(number);
       final data = ByteData.sublistView(page);
       final cells = data.getUint16(start + 3);
-      var child = data.getUint32(start + 8);
-      separator = null;
-      for (var i = 0; i < cells; i++) {
-        final offset = data.getUint16(start + 12 + i * 2);
+      var lo = 0;
+      var hi = cells;
+      BigInt? matchSep;
+      int? matchLeft;
+      while (lo < hi) {
+        final mid = (lo + hi) >> 1;
+        final offset = data.getUint16(start + 12 + mid * 2);
         if (offset + 4 > pageSize) return null;
-        final left = data.getUint32(offset);
         final rowid = _interiorKey(page, offset + 4);
         if (rowid == null) return null;
         if (key <= rowid) {
-          child = left;
-          separator = rowid;
-          break;
+          matchSep = rowid;
+          matchLeft = data.getUint32(offset);
+          hi = mid;
+        } else {
+          lo = mid + 1;
         }
       }
-      if (child < 1 || child > pages.length) return null;
+      final int child;
+      if (lo < cells && matchLeft != null) {
+        child = matchLeft;
+        separator = matchSep;
+      } else {
+        child = data.getUint32(start + 8);
+        separator = null;
+      }
+      if (child < 1 || child > _pageCount) return null;
       number = child;
     }
   }
@@ -969,11 +1044,17 @@ final class _Pages {
     try {
       final payload = RecordEncoder.encode(values, encoding: encoding);
       if (payload.length > pageSize - 35) return null;
-      final prefix = [
-        ...RecordEncoder.varint(BigInt.from(payload.length)),
-        ...RecordEncoder.varint(rowId.toUnsigned(64))
-      ];
-      return Uint8List.fromList([...prefix, ...payload]);
+      final sizeVarint = RecordEncoder.varint(BigInt.from(payload.length));
+      final keyVarint = RecordEncoder.varint(rowId.toUnsigned(64));
+      final cell =
+          Uint8List(sizeVarint.length + keyVarint.length + payload.length);
+      var cursor = 0;
+      cell.setRange(cursor, cursor + sizeVarint.length, sizeVarint);
+      cursor += sizeVarint.length;
+      cell.setRange(cursor, cursor + keyVarint.length, keyVarint);
+      cursor += keyVarint.length;
+      cell.setRange(cursor, cell.length, payload);
+      return cell;
     } on Object {
       return null;
     }
@@ -1125,7 +1206,7 @@ final class _Pages {
     final cells = interiorCells(parent);
     if (cells == null) return false;
     final start = parent == 1 ? 100 : 0;
-    final right = ByteData.sublistView(pages[parent - 1]).getUint32(start + 8);
+    final right = ByteData.sublistView(bytes(parent)).getUint32(start + 8);
     if (edge.$3) {
       if (cells.isEmpty) {
         if (parent != root || parent == 1) return false;
@@ -1133,8 +1214,7 @@ final class _Pages {
         empty[0] = 13;
         ByteData.sublistView(empty)
             .setUint16(5, pageSize == 65536 ? 0 : pageSize);
-        pages[parent - 1] = empty;
-        _copied.add(parent);
+        setPage(parent, empty);
         return _freePage(leaf);
       }
       final last = cells.removeLast();
@@ -1159,7 +1239,7 @@ final class _Pages {
     final kids = children(number);
     if (cells == null || kids == null) return false;
     final start = number == 1 ? 100 : 0;
-    final right = ByteData.sublistView(pages[number - 1]).getUint32(start + 8);
+    final right = ByteData.sublistView(bytes(number)).getUint32(start + 8);
     for (var i = 0; i < cells.length; i++) {
       if (_cellKey(cells[i]) != oldKey) continue;
       final child = ByteData.sublistView(cells[i]).getUint32(0);
@@ -1178,12 +1258,11 @@ final class _Pages {
 
   bool _collapse(int root, int parent) {
     final start = parent == 1 ? 100 : 0;
-    final child = ByteData.sublistView(pages[parent - 1]).getUint32(start + 8);
-    if (child < 1 || child > pages.length || child == parent) return false;
+    final child = ByteData.sublistView(bytes(parent)).getUint32(start + 8);
+    if (child < 1 || child > _pageCount || child == parent) return false;
     if (parent == root) {
       if (parent == 1) return false;
-      pages[parent - 1] = Uint8List.fromList(pages[child - 1]);
-      _copied.add(parent);
+      setPage(parent, Uint8List.fromList(bytes(child)));
       return _freePage(child);
     }
     final edge = _findEdge(root, parent, <int>{});
@@ -1196,7 +1275,7 @@ final class _Pages {
     final cells = interiorCells(parent);
     if (cells == null) return false;
     final start = parent == 1 ? 100 : 0;
-    final right = ByteData.sublistView(pages[parent - 1]).getUint32(start + 8);
+    final right = ByteData.sublistView(bytes(parent)).getUint32(start + 8);
     if (edge.$3) return writeInterior(parent, cells, child);
     if (edge.$2 < 0 || edge.$2 >= cells.length) return false;
     final key = _cellKey(cells[edge.$2]);
@@ -1208,7 +1287,7 @@ final class _Pages {
   }
 
   bool _freePage(int number) {
-    if (number < 2 || number > pages.length) return false;
+    if (number < 2 || number > _pageCount) return false;
     final page = cow(number);
     page.fillRange(0, pageSize, 0);
     final trunk = ByteData.sublistView(page);
@@ -1223,7 +1302,7 @@ final class _Pages {
   (int, int, bool)? _findEdge(int node, int target, Set<int> seen) {
     if (!seen.add(node) || type(node) != 5) return null;
     final start = node == 1 ? 100 : 0;
-    final page = pages[node - 1];
+    final page = bytes(node);
     final data = ByteData.sublistView(page);
     final cells = data.getUint16(start + 3);
     for (var i = 0; i < cells; i++) {
@@ -1252,13 +1331,27 @@ final class _Pages {
     final counter = data.getUint32(24) + 1;
     data.setUint32(24, counter);
     data.setUint32(92, counter);
-    data.setUint32(28, pages.length);
+    data.setUint32(28, _pageCount);
   }
 
+  RowidPageDelta delta() => RowidPageDelta(
+        {
+          for (final entry in _dirty.entries)
+            if (entry.key >= 1 && entry.key <= _pageCount)
+              entry.key: entry.value
+        },
+        _pageCount,
+      );
+
   Uint8List assemble() {
-    final image = Uint8List(pages.length * pageSize);
-    for (var i = 0; i < pages.length; i++) {
-      image.setRange(i * pageSize, (i + 1) * pageSize, pages[i]);
+    final totalLength = _pageCount * pageSize;
+    final image = Uint8List(totalLength);
+    final copyLength = _base.length < totalLength ? _base.length : totalLength;
+    image.setRange(0, copyLength, _base);
+    for (final entry in _dirty.entries) {
+      if (entry.key < 1 || entry.key > _pageCount) continue;
+      final start = (entry.key - 1) * pageSize;
+      image.setRange(start, start + pageSize, entry.value);
     }
     return image;
   }

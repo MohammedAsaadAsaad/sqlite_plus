@@ -532,4 +532,37 @@ void main() {
     expect(operations, 6);
     expect(connection.queries, hasLength(6));
   });
+
+  test('stream() yields mapped entities lazily in query order', () async {
+    final mapping = _Mapping();
+    final db = await MutableSqliteDatabase.create();
+    addTearDown(db.close);
+    final connection = MutableDatabaseConnection(db);
+    await db.execute('CREATE TABLE ${quoteIdentifier(mapping.type.tableName)}('
+        '${mapping.type.columns.map((column) => '${quoteIdentifier(column.sqlName)} ${column.codec.sqlType}').join(', ')})');
+    final seed = [
+      _Item(BigInt.from(1), 'Ada', 3, true, Uint8List.fromList([1, 2]), 2.5,
+          DateTime.utc(2020, 1, 1)),
+      _Item(BigInt.from(2), 'Bob', null, false, Uint8List.fromList([2]), 1.5,
+          DateTime.utc(2020, 1, 2)),
+      _Item(BigInt.from(3), 'Cy', 1, true, Uint8List.fromList([3]), 3.5,
+          DateTime.utc(2020, 1, 3)),
+    ];
+    for (final item in seed) {
+      await db.execute(
+          'INSERT INTO ${quoteIdentifier(mapping.type.tableName)} VALUES(?,?,?,?,?,?,?)',
+          mapping.type.columns
+              .map((column) => column.readEncoded(item))
+              .toList());
+    }
+    final query = TypedQuery(type: mapping.type, connection: connection);
+    final streamed = await query.orderBy([mapping.id.asc()]).stream().toList();
+    expect(streamed.map((e) => e.id).toList(), _integers([1, 2, 3]));
+    expect(streamed.map((e) => e.name).toList(), ['Ada', 'Bob', 'Cy']);
+
+    // Early break works cleanly on stream().
+    final firstTwo =
+        await query.orderBy([mapping.id.asc()]).stream().take(2).toList();
+    expect(firstTwo.map((e) => e.id).toList(), _integers([1, 2]));
+  });
 }

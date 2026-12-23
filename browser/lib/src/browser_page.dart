@@ -361,13 +361,18 @@ class _BrowserPageState extends State<BrowserPage> {
                           object: _selected,
                           slice: _slice,
                           busy: _busy,
-                          onFirst: _slice.offset == 0 ? null : () => _load(0),
-                          onPrevious:
-                              _slice.offset == 0 ? null : () => _move(-1),
+                          onFirst: (_slice.hasPrevious || _slice.offset != 0)
+                              ? () => _load(0)
+                              : null,
+                          onPrevious: (_slice.hasPrevious || _slice.offset > 0)
+                              ? () => _move(-1)
+                              : null,
                           onNext: _hasNext ? () => _move(1) : null,
-                          onLast: _lastOffset == null
-                              ? null
-                              : () => _load(_lastOffset!),
+                          onLast: _lastOffset != null
+                              ? () => _load(_lastOffset!)
+                              : (_canKeyset && _hasNext)
+                                  ? () => _load(-1, fromEnd: true)
+                                  : null,
                           onJump: _jump,
                           onInsert: _selected == null ? null : _insert,
                           onEdit: _edit,
@@ -640,14 +645,26 @@ class _BrowserPageState extends State<BrowserPage> {
     }, progress: shown);
   }
 
+  bool get _canKeyset =>
+      session.isPaged &&
+      _slice.hasRowid &&
+      _sortColumn == null &&
+      _searches.isEmpty;
+
   bool get _hasNext {
     if (_slice.totalKnown) {
-      return _slice.offset + _slice.rows.length < _slice.total;
+      return _slice.offset >= 0 &&
+          _slice.offset + _slice.rows.length < _slice.total;
     }
-    return _slice.rows.length == _slice.limit && _slice.limit > 0;
+    return _slice.hasMore;
   }
 
-  Future<void> _load(int offset) async {
+  Future<void> _load(
+    int offset, {
+    BigInt? afterRowid,
+    BigInt? beforeRowid,
+    bool fromEnd = false,
+  }) async {
     final selected = _selected;
     if (selected == null) return;
     if (selected.type != 'table' && selected.type != 'view') return;
@@ -658,11 +675,17 @@ class _BrowserPageState extends State<BrowserPage> {
         orderBy: _sortColumn,
         ascending: _sortAscending,
         contains: _searches,
+        afterRowid: afterRowid,
+        beforeRowid: beforeRowid,
+        fromEnd: fromEnd,
       );
       if (!mounted) return;
       setState(() => _slice = slice);
     });
-    if (!mounted || _selected?.name != selected.name || _slice.totalKnown) {
+    if (!mounted ||
+        _selected?.name != selected.name ||
+        _slice.totalKnown ||
+        session.isPaged) {
       return;
     }
     final total = await session.countRows(
@@ -678,12 +701,35 @@ class _BrowserPageState extends State<BrowserPage> {
         total: total,
         offset: _slice.offset,
         limit: _slice.limit,
+        hasMore: _slice.hasMore,
+        hasPrevious: _slice.hasPrevious,
       );
     });
   }
 
   Future<void> _move(int direction) {
-    final next = _slice.offset + direction * _slice.limit;
+    if (_canKeyset && _slice.rows.isNotEmpty) {
+      if (direction > 0) {
+        final lastRowid = _slice.rows.last.first;
+        if (lastRowid is BigInt) {
+          final nextOffset =
+              _slice.offset < 0 ? -1 : _slice.offset + _slice.rows.length;
+          return _load(nextOffset, afterRowid: lastRowid);
+        }
+      } else if (direction < 0) {
+        final firstRowid = _slice.rows.first.first;
+        if (firstRowid is BigInt) {
+          final prevOffset = _slice.offset < 0
+              ? -1
+              : (_slice.offset - _slice.limit < 0
+                  ? 0
+                  : _slice.offset - _slice.limit);
+          return _load(prevOffset, beforeRowid: firstRowid);
+        }
+      }
+    }
+    final base = _slice.offset < 0 ? 0 : _slice.offset;
+    final next = base + direction * _slice.limit;
     return _load(next < 0 ? 0 : next);
   }
 
@@ -983,20 +1029,75 @@ class _BrowserPageState extends State<BrowserPage> {
       if (message != null && message.isNotEmpty) _showMessage(message);
       return;
     }
-    await _openImage(opened.bytes, opened.name, location: opened.location);
+    await _openLaunchedFile(opened);
   }
 
   Future<void> _onLaunched(OpenedFile opened) async {
     if (!mounted || _busy) return;
     if (session.isOpen && !await _confirmDiscard()) return;
-    await _openImage(opened.bytes, opened.name, location: opened.location);
+    await _openLaunchedFile(opened);
+  }
+
+  Future<void> _openLaunchedFile(OpenedFile opened) async {
+    final path = opened.path;
+    if (path != null && path.isNotEmpty) {
+      await _openFilePath(path, opened.name);
+      return;
+    }
+    final bytes = opened.bytes;
+    if (bytes != null) {
+      await _openImage(bytes, opened.name, location: opened.location);
+    }
   }
 
   Future<void> _openRecent(RecentFile file) async {
     if (session.isOpen && !await _confirmDiscard()) return;
     try {
+      final directPath = widget.recents.readablePath(file);
+      if (directPath != null) {
+        await _openFilePath(directPath, file.name);
+        return;
+      }
       final bytes = await widget.recents.read(file);
       await _openImage(bytes, file.name, location: file.location);
+    } catch (error) {
+      _showMessage('$error');
+    }
+  }
+
+  Future<void> _openFilePath(String path, String name) async {
+    await _guard(() async {
+      await session.openFile(path, label: name);
+      if (!mounted) return;
+      setState(() {
+        _selected = null;
+        _slice = TableSlice.empty;
+        _result = null;
+        _notice = session.isReadOnly
+            ? PageNotice(
+                'Opened $name in paged read-only mode (large file)',
+                NoticeKind.ok,
+              )
+            : null;
+        _log.clear();
+        _graphKey = _graphIdentity(path);
+        _graphLayout = {};
+        _sortColumn = null;
+        _sortAscending = true;
+        _searches.clear();
+      });
+    });
+    if (!session.isOpen || session.label != name) return;
+    try {
+      if (session.isReadOnly) {
+        await widget.recents.rememberPath(name: name, path: path);
+      } else {
+        await widget.recents.remember(
+          name: name,
+          bytes: session.exportBytes(),
+          location: path,
+        );
+      }
     } catch (error) {
       _showMessage('$error');
     }
@@ -1037,23 +1138,35 @@ class _BrowserPageState extends State<BrowserPage> {
 
   Future<void> _openDatabase() async {
     if (session.isOpen && !await _confirmDiscard()) return;
-    final picked = await FilePicker.platform.pickFiles(withData: true);
+    final picked = await FilePicker.platform.pickFiles(withData: false);
     if (picked == null || picked.files.isEmpty) return;
     final file = picked.files.single;
+    final path = file.path;
+    if (path != null && path.isNotEmpty) {
+      if (path.startsWith('content:')) {
+        final staged = await LaunchBridge.stageLocation(path);
+        if (staged != null) {
+          await _openFilePath(staged, file.name);
+          return;
+        }
+      } else {
+        await _openFilePath(path, file.name);
+        return;
+      }
+    }
     final bytes = file.bytes;
     if (bytes == null) {
-      _showMessage('This platform did not return the file bytes.');
+      _showMessage('This platform did not return a readable file path.');
       return;
     }
-    final path = file.path;
-    final location =
-        path != null && path.isNotEmpty && !path.startsWith('content:')
-            ? path
-            : null;
-    await _openImage(bytes, file.name, location: location);
+    await _openImage(bytes, file.name);
   }
 
   Future<void> _saveDatabase() async {
+    if (session.isReadOnly) {
+      _showMessage('Large file is open in paged read-only mode.');
+      return;
+    }
     late final Uint8List bytes;
     try {
       bytes = session.exportBytes();

@@ -236,6 +236,88 @@ final class RollbackJournalPager implements ImagePager {
     }
   }
 
+  /// Commits a pre-computed [changedPages] delta without scanning unchanged
+  /// pages or copying the full cached image.
+  ///
+  /// Uses the exact same redo wire format as [commitImage] so crash recovery is
+  /// byte-identical.
+  Future<void> commitPageDelta(
+          Map<int, Uint8List> changedPages, int nextPageCount) =>
+      _exclusive(() async {
+        if (_pending) {
+          throw StateError('Staged redo already open');
+        }
+        final nextLength = nextPageCount * pageSize;
+        if (nextPageCount < 1 || nextLength > maxImageBytes) {
+          throw const FormatException('Image limit exceeded');
+        }
+        if (_fileJournalMode != 'delete') {
+          final merged = Uint8List.fromList(_view());
+          final nextImage = RowidPageDelta(changedPages, nextPageCount).applyTo(
+            merged,
+            pageSize,
+          );
+          await _commitOfficial(
+              _fileJournalMode == 'wal' ? _walImage(nextImage) : nextImage);
+          return;
+        }
+        if (_addends.isNotEmpty) await _checkpoint();
+        final original = _cached;
+        final oldPages = original.length ~/ pageSize;
+        final sorted = changedPages.keys.toList()..sort();
+        final pages = <int>[];
+        final bodies = <Uint8List>[];
+        for (final page in sorted) {
+          if (page < 1 || page > nextPageCount) continue;
+          final pageBytes = changedPages[page]!;
+          if (pageBytes.length != pageSize) {
+            throw const FormatException('Invalid replacement database page');
+          }
+          if (page == 1) {
+            final header = DatabaseHeader.decode(pageBytes);
+            if (header.pageSize != pageSize ||
+                header.readVersion != 1 ||
+                header.writeVersion != 1 ||
+                !header.hasValidDatabaseSize ||
+                header.databaseSize != nextPageCount) {
+              throw const FormatException('Invalid replacement database image');
+            }
+          }
+          if (page <= oldPages) {
+            final body = _extentPage(original, page, pageBytes);
+            if (body == null) continue;
+            pages.add(page);
+            bodies.add(body);
+          } else {
+            pages.add(page);
+            bodies.add(_fullPageBytes(pageBytes));
+          }
+        }
+        if (pages.isEmpty) {
+          if (nextPageCount == oldPages) return;
+          final page = nextPageCount < 1 ? 1 : nextPageCount;
+          final fallback = changedPages[page] ??
+              Uint8List.sublistView(
+                  original, (page - 1) * pageSize, page * pageSize);
+          pages.add(page);
+          bodies.add(_fullPageBytes(fallback));
+        }
+        try {
+          final record = _encode(pages, bodies, nextPageCount);
+          await _append(record.bytes);
+          _salt = record.salt;
+          _chain = record.chain;
+          _redoEnd = record.end;
+          _redoOpen = true;
+          _cached = RowidPageDelta(changedPages, nextPageCount)
+              .applyTo(_cached, pageSize);
+          if (_redoEnd > checkpointBytes) await _checkpoint();
+        } catch (_) {
+          _failed = true;
+          rethrow;
+        }
+      });
+
   /// Records an integer-column addend without rewriting the leaves.
   ///
   /// The live connection keeps applying the addend. Restart applies it to the
@@ -333,6 +415,47 @@ final class RollbackJournalPager implements ImagePager {
     final body = Uint8List(1 + pageSize);
     body[0] = 0;
     body.setRange(1, body.length, image, (page - 1) * pageSize);
+    return body;
+  }
+
+  Uint8List _fullPageBytes(Uint8List pageBytes) {
+    final body = Uint8List(1 + pageSize);
+    body[0] = 0;
+    body.setRange(1, body.length, pageBytes);
+    return body;
+  }
+
+  Uint8List? _extentPage(Uint8List before, int page, Uint8List afterPage) {
+    final start = (page - 1) * pageSize;
+    final runs = <(int, int)>[];
+    var index = 0;
+    while (index < pageSize) {
+      if (before[start + index] == afterPage[index]) {
+        index++;
+        continue;
+      }
+      final run = index;
+      while (index < pageSize && before[start + index] != afterPage[index]) {
+        index++;
+      }
+      runs.add((run, index - run));
+    }
+    if (runs.isEmpty) return null;
+    var sparse = 1;
+    for (final run in runs) {
+      sparse += 4 + run.$2;
+    }
+    if (sparse >= 1 + pageSize) return _fullPageBytes(afterPage);
+    final body = Uint8List(sparse);
+    body[0] = 1;
+    final data = ByteData.sublistView(body);
+    var cursor = 1;
+    for (final run in runs) {
+      data.setUint16(cursor, run.$1);
+      data.setUint16(cursor + 2, run.$2);
+      body.setRange(cursor + 4, cursor + 4 + run.$2, afterPage, run.$1);
+      cursor += 4 + run.$2;
+    }
     return body;
   }
 

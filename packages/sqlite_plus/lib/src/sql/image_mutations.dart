@@ -239,6 +239,8 @@ final class ImageMutations {
       entry.value.invalidateResidentKeys();
     }
     _loadedRows.clear();
+    _pendingSingleOp = null;
+    _singleOpEligible = false;
   }
 
   /// Plain row changes can wait for the next read. Generated columns, views,
@@ -267,11 +269,114 @@ final class ImageMutations {
     schemaChanged = false;
     // [image] already contains every journaled addend.
     _journaledAddends.clear();
+    _pendingSingleOp = null;
+    _singleOpEligible = true;
     for (final entry in _tables.entries) {
       _loadedRows[entry.key] = List<TableRow>.of(entry.value.rows);
     }
   }
 
+  /// O(1) rebase after [tryFastPageDelta] committed one hot single-row op.
+  void rebaseSingleOp(Uint8List image) {
+    final op = _pendingSingleOp;
+    original = image;
+    schemaChanged = false;
+    _journaledAddends.clear();
+    _pendingSingleOp = null;
+    _singleOpEligible = true;
+    if (op == null) {
+      rebase(image);
+      return;
+    }
+    final loaded = _loadedRows[op.tableKey];
+    if (loaded == null) {
+      final table = _tables[op.tableKey];
+      if (table != null) {
+        _loadedRows[op.tableKey] = List<TableRow>.of(table.rows);
+      }
+      return;
+    }
+    switch (op.kind) {
+      case _SingleOpKind.append:
+        loaded.add(op.row!);
+      case _SingleOpKind.replace:
+        if (op.index >= 0 && op.index < loaded.length) {
+          loaded[op.index] = op.row!;
+        } else {
+          final table = _tables[op.tableKey];
+          if (table != null) {
+            _loadedRows[op.tableKey] = List<TableRow>.of(table.rows);
+          }
+        }
+      case _SingleOpKind.delete:
+        if (op.index >= 0 && op.index < loaded.length) {
+          loaded.removeAt(op.index);
+        } else {
+          final table = _tables[op.tableKey];
+          if (table != null) {
+            _loadedRows[op.tableKey] = List<TableRow>.of(table.rows);
+          }
+        }
+    }
+  }
+
+  void _recordSingleOp(_SingleOpKind kind, String tableKey, BigInt rowId,
+      {int index = -1, TableRow? row}) {
+    if (_singleOpEligible && _pendingSingleOp == null) {
+      _pendingSingleOp = _PendingSingleOp(kind, tableKey, rowId, index, row);
+    } else {
+      _singleOpEligible = false;
+      _pendingSingleOp = null;
+    }
+  }
+
+  void _invalidateSingleOp() {
+    _singleOpEligible = false;
+    _pendingSingleOp = null;
+  }
+
+  /// O(1) changed-page delta for one hot single-row autocommit, avoiding
+  /// full-row scans and full-image allocations.
+  RowidPageDelta? tryFastPageDelta() {
+    final op = _pendingSingleOp;
+    if (op == null ||
+        schemaChanged ||
+        _sequences.isNotEmpty ||
+        _journaledAddends.isNotEmpty) {
+      return null;
+    }
+    final table = _tables[op.tableKey];
+    if (table == null ||
+        op.tableKey.startsWith('sqlite_') ||
+        table.view ||
+        table.schema.withoutRowid ||
+        table.schema.virtual ||
+        table.schema.rootPage < 0) {
+      return null;
+    }
+    for (final candidate in _tables.values) {
+      final pending = candidate.columnAddends;
+      if (pending != null && pending.isNotEmpty) return null;
+    }
+    if (_indexes.any((index) => asciiLower(index.table) == op.tableKey)) {
+      return null;
+    }
+    final root = _tableRoot(table);
+    if (root == null) return null;
+    switch (op.kind) {
+      case _SingleOpKind.append:
+        return RowidPagePatch.appendDelta(
+            original, root, op.rowId, _storedValues(table, op.row!));
+      case _SingleOpKind.replace:
+        return RowidPagePatch.replaceDelta(
+            original, root, op.rowId, _storedValues(table, op.row!));
+      case _SingleOpKind.delete:
+        return RowidPagePatch.deleteDelta(original, root, op.rowId);
+    }
+  }
+
+  _PendingSingleOp? _pendingSingleOp;
+  bool _singleOpEligible = true;
   final int encoding;
   final Map<String, _Table> _tables = {};
   final List<_Index> _indexes = [];
@@ -2006,7 +2111,10 @@ final class ImageMutations {
       bool? recursiveTriggers,
       SqlPreparation? preparation}) async {
     final outer = _executionDepth++ == 0;
-    if (outer) wroteRows = false;
+    if (outer) {
+      wroteRows = false;
+      _invalidateSingleOp();
+    }
     _subqueries.add(null);
     _targetAliases.add({});
     _conflictPolicies.add(_conflictPolicies.lastOrNull);
@@ -4736,10 +4844,11 @@ final class ImageMutations {
 
   List<Object?> _storedValues(_Table table, TableRow row) {
     final columns = table.schema.columns;
-    return [
-      for (final column in table.schema.storageColumns)
-        row.values[columns.indexOf(column)]
-    ];
+    final storage = table.schema.storageColumns;
+    if (!table.schema.withoutRowid && storage.length == columns.length) {
+      return row.values;
+    }
+    return [for (final column in storage) row.values[columns.indexOf(column)]];
   }
 
   bool _sameRowInstances(List<TableRow> before, List<TableRow> after) {
@@ -5575,6 +5684,7 @@ final class ImageMutations {
     table.columnAddends = null;
     table.invalidateResidentKeys();
     wroteRows = removed > 0;
+    if (wroteRows) _invalidateSingleOp();
     // The in-place writer refuses NOT NULL, UNIQUE, and the other tokens in
     // its pattern, and it cannot keep a secondary index. Those tables compact
     // on the next read, so a refused rebuild must not run inside this statement.
@@ -5619,10 +5729,31 @@ final class ImageMutations {
     table.columnAddends = current;
     table.valueIndexes?.remove(column);
     wroteRows = true;
+    _invalidateSingleOp();
     final count = table.rows.length;
     _beginCounters();
     _counterFrames.lastOrNull?.addChanges(count);
     return MutationImage(original, count, null);
+  }
+
+  static int _findRowIndex(List<TableRow> rows, TableRow target) {
+    final id = target.rowId;
+    var lo = 0;
+    var hi = rows.length - 1;
+    while (lo <= hi) {
+      final mid = (lo + hi) >> 1;
+      final row = rows[mid];
+      if (identical(row, target)) return mid;
+      final cmp = row.rowId.compareTo(id);
+      if (cmp < 0) {
+        lo = mid + 1;
+      } else if (cmp > 0) {
+        hi = mid - 1;
+      } else {
+        break;
+      }
+    }
+    return rows.indexOf(target);
   }
 
   MutationImage? _tryHotRowIncrement(String sql, List<Object?> parameters,
@@ -5630,7 +5761,8 @@ final class ImageMutations {
     if (parameters.length != 1) return null;
     final match = _scanIncrementWhere(sql.trim());
     if (match == null) return null;
-    final table = _tables[asciiLower(match.$1)];
+    final tableKey = asciiLower(match.$1);
+    final table = _tables[tableKey];
     if (table == null || !_simpleTable(table, foreignKeys: foreignKeys)) {
       return null;
     }
@@ -5646,7 +5778,7 @@ final class ImageMutations {
       return null;
     }
     if (_indexes.any((index) =>
-        asciiLower(index.table) == asciiLower(table.schema.name) &&
+        asciiLower(index.table) == tableKey &&
         index.referencedColumns.contains(columnName))) {
       return null;
     }
@@ -5663,13 +5795,15 @@ final class ImageMutations {
     final values = List<Object?>.of(existing.values);
     values[column] = stored + match.$3;
     final updated = TableRow(rowId, values);
-    final index = table.rows.indexOf(existing);
+    final index = _findRowIndex(table.rows, existing);
     if (index < 0) return null;
     table.rows[index] = updated;
     table.rowidOrder = null;
     table.rowById![rowId] = updated;
     table.valueIndexes?.remove(column);
     wroteRows = true;
+    _recordSingleOp(_SingleOpKind.replace, tableKey, rowId,
+        index: index, row: updated);
     _beginCounters();
     _changed();
     return MutationImage(original, 1, null);
@@ -5699,11 +5833,14 @@ final class ImageMutations {
       _beginCounters();
       return MutationImage(original, 0, null);
     }
-    table.rows.remove(existing);
+    final index = _findRowIndex(table.rows, existing);
+    if (index < 0) return null;
+    table.rows.removeAt(index);
     table.rowById!.remove(rowId);
     table.residentRowids?.remove(rowId);
     table.valueIndexes = null;
     wroteRows = true;
+    _recordSingleOp(_SingleOpKind.delete, key, rowId, index: index);
     _beginCounters();
     _changed();
     return MutationImage(original, 1, null);
@@ -5944,10 +6081,16 @@ final class ImageMutations {
     if (!table.residentRowids!.add(rowId)) {
       throw const SqlConstraintException('UNIQUE constraint failed: rowid');
     }
+    final strictlyAppend = table.rows.isEmpty || rowId > table.rows.last.rowId;
     table.rows.add(row);
     table.rowById = null;
     table.valueIndexes = null;
     wroteRows = true;
+    if (strictlyAppend) {
+      _recordSingleOp(_SingleOpKind.append, plan.tableKey, rowId, row: row);
+    } else {
+      _invalidateSingleOp();
+    }
     _changed(insertedRowid: rowId);
     return MutationImage(original, 1, rowId);
   }
@@ -6453,4 +6596,16 @@ final class ImageMutations {
     if (addend == null || addend == BigInt.zero) return value;
     return _addStored(value, addend);
   }
+}
+
+enum _SingleOpKind { append, replace, delete }
+
+final class _PendingSingleOp {
+  const _PendingSingleOp(
+      this.kind, this.tableKey, this.rowId, this.index, this.row);
+  final _SingleOpKind kind;
+  final String tableKey;
+  final BigInt rowId;
+  final int index;
+  final TableRow? row;
 }

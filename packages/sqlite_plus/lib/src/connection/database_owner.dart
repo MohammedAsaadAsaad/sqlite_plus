@@ -41,6 +41,7 @@ Future<DatabaseOwner> openDatabase(
   String path, {
   bool directoryEntriesDurable = true,
   bool wal = false,
+  bool? loopbackLease,
   int? version,
   OnDatabaseConfigure? onConfigure,
   OnDatabaseCreate? onCreate,
@@ -58,8 +59,8 @@ Future<DatabaseOwner> openDatabase(
     throw UnsupportedError('Durably provision database and sidecar first');
   }
   if (!wal) await _provisionRollback(path);
-  final owner =
-      await DatabaseOwner.open(path, directoryEntriesDurable: true, wal: wal);
+  final owner = await DatabaseOwner.open(path,
+      directoryEntriesDurable: true, wal: wal, loopbackLease: loopbackLease);
   try {
     if (onConfigure != null) await onConfigure(owner);
     if (version != null) {
@@ -117,17 +118,23 @@ Future<void> _provisionRollback(String path) async {
 /// connect through DatabaseClient; never open additional file handles directly.
 ///
 /// Existing file entries must already be durable. All participating clients use
-/// the same canonical path (hard-link aliases are unsupported). A loopback port
-/// lease also prevents separate owner isolates in this process from bypassing
-/// POSIX's process-scoped file locks. Hash/port collisions fail closed as busy.
-/// No SQL/data is served over the socket; RPC uses Dart SendPorts only.
+/// the same canonical path (hard-link aliases are unsupported). On desktop POSIX
+/// hosts a loopback port lease prevents separate owner isolates in the same
+/// process from bypassing POSIX process-scoped file locks. On Windows (where
+/// OS locks are per-handle) and Android (where release builds disallow loopback
+/// sockets without `INTERNET`), the loopback lease defaults to off unless
+/// explicitly enabled via [loopbackLease]. No SQL/data is served over the
+/// socket; RPC uses Dart SendPorts only.
 final class DatabaseOwner {
-  DatabaseOwner._(this._isolate, this.sendPort, this._admin, this.client);
+  DatabaseOwner._(
+      this._isolate, this.sendPort, this._admin, this.client, this._leaseKey);
   final Isolate _isolate;
   final SendPort sendPort;
   final Capability _admin;
   final DatabaseClient client;
+  final String _leaseKey;
   bool _closed = false;
+  static final Set<String> _openPaths = {};
 
   /// Whether [close] has not run.
   bool get isOpen => !_closed;
@@ -141,18 +148,26 @@ final class DatabaseOwner {
       );
 
   static Future<DatabaseOwner> open(String path,
-      {required bool directoryEntriesDurable, bool wal = false}) async {
+      {required bool directoryEntriesDurable,
+      bool wal = false,
+      bool? loopbackLease}) async {
     if (!directoryEntriesDurable) {
       throw UnsupportedError('Durably provision database and sidecar first');
     }
     final canonical = await File(path).resolveSymbolicLinks();
+    final leaseKey = Platform.isWindows ? canonical.toLowerCase() : canonical;
+    final useLoopback =
+        loopbackLease ?? (!Platform.isWindows && !Platform.isAndroid);
+    if (!_openPaths.add(leaseKey)) {
+      throw StateError('Database path is already open in this isolate');
+    }
     final ready = ReceivePort();
     final exited = ReceivePort();
     final admin = Capability();
     Isolate? isolate;
     try {
       isolate = await Isolate.spawn(
-          _runOwner, [canonical, wal, admin, ready.sendPort]);
+          _runOwner, [canonical, wal, admin, ready.sendPort, useLoopback]);
       isolate.addOnExitListener(exited.sendPort);
       final response =
           await ready.first.timeout(const Duration(seconds: 30)) as List;
@@ -167,8 +182,10 @@ final class DatabaseOwner {
       final port = response[1] as SendPort;
       final opened = isolate;
       isolate = null;
-      return DatabaseOwner._(opened, port, admin, DatabaseClient.connect(port));
+      return DatabaseOwner._(
+          opened, port, admin, DatabaseClient.connect(port), leaseKey);
     } catch (_) {
+      _openPaths.remove(leaseKey);
       if (isolate != null) await _releaseFailedOwner(isolate, exited);
       rethrow;
     } finally {
@@ -274,6 +291,7 @@ final class DatabaseOwner {
         control.close();
       }
     } finally {
+      _openPaths.remove(_leaseKey);
       client.close();
       _isolate.kill(priority: Isolate.immediate);
     }
@@ -365,6 +383,7 @@ Future<void> _runOwner(List<Object?> args) async {
   final walMode = args[1] as bool;
   final admin = args[2] as Capability;
   final startup = args[3] as SendPort;
+  final useLoopback = args.length > 4 ? args[4] as bool : true;
   final requests = ReceivePort();
   ServerSocket? guard;
   DurableFileStorageBackend? main;
@@ -373,10 +392,12 @@ Future<void> _runOwner(List<Object?> args) async {
   WalPager? walPager;
   var announced = false;
   try {
-    guard = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4, _leasePort(path),
-        shared: false);
-    guard.listen((socket) => socket.destroy());
+    if (useLoopback) {
+      guard = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4, _leasePort(path),
+          shared: false);
+      guard.listen((socket) => socket.destroy());
+    }
     // Closing any same-process descriptor can drop a POSIX lock; only this
     // isolate opens a handle to main, after acquiring the cross-isolate guard.
     main = await DurableFileStorageBackend.openExclusive(path,
@@ -431,7 +452,7 @@ Future<void> _runOwner(List<Object?> args) async {
           if (raw[4] != admin) throw StateError('Owner authority required');
           await active.close();
           database = null;
-          await guard!.close();
+          await guard?.close();
           guard = null;
           reply.send(['ok', null, false]);
           break;

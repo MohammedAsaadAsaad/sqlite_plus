@@ -76,4 +76,38 @@ void main() {
     await db.close();
     await expectLater(db.query('SELECT * FROM t'), throwsStateError);
   });
+
+  test('paged adapter records queries, mutations, plans, and live pagerStats',
+      () async {
+    final seed = await openInMemory();
+    final main = PagedMemoryStorage();
+    await main.write(0, seed.exportImage());
+    await seed.close();
+    final journal = PagedMemoryStorage();
+    final pager = await MutablePagePager.open(main, journal, maxCachedPages: 8);
+    final engine = await PagedSqliteDatabase.open(pager);
+    addTearDown(engine.close);
+
+    final inspector = SqlInspector();
+    final db = inspector.paged(engine, label: 'big');
+    await db.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)');
+    await db.execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')");
+    final result = await db.query('SELECT label FROM items WHERE id = 2');
+    expect(result.rows, [
+      ['beta']
+    ]);
+
+    final plan = await db.explain('SELECT label FROM items WHERE id = ?', [2]);
+    expect(plan.hasRowidBound, isTrue);
+
+    final stats = db.pagerStats;
+    expect(stats, isNotNull);
+    expect(stats!.diskPagesWritten, greaterThan(0));
+    expect(stats.pagesRead, greaterThan(0));
+    expect(stats.toJson()['diskPagesWritten'], stats.diskPagesWritten);
+
+    final report = inspector.snapshot();
+    expect(report.executeCount, 2);
+    expect(report.queryCount, 1);
+  });
 }
