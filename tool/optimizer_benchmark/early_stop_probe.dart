@@ -20,8 +20,8 @@ Future<void> main(List<String> args) async {
     _ => throw ArgumentError(mode),
   };
   final result = await db.query(sql);
-  final checksum = result.rows.length ^
-      (result.rows.single.single as BigInt).toInt();
+  final checksum =
+      result.rows.length ^ (result.rows.single.single as BigInt).toInt();
   watch.stop();
   await db.close();
   print('${watch.elapsedMicroseconds} $checksum');

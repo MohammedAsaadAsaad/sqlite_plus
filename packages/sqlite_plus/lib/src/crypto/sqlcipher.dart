@@ -177,10 +177,33 @@ abstract final class SqlCipher {
     }
   }
 
+  /// Decrypts a single 1-based [pageNumber] buffer of length [pageSize] in place.
+  ///
+  /// Verifies the page HMAC-SHA512 before decrypting AES-256-CBC and restores
+  /// the SQLite magic header on page 1. Throws [FormatException] on bad MAC.
+  static void decryptPageInPlace(
+      Uint8List page, int pageNumber, SqlCipherKeys keys) {
+    if (pageNumber < 1) throw RangeError.value(pageNumber, 'pageNumber');
+    _cryptPage(page, pageNumber, page.length, keys,
+        encrypt: false, baseOffset: 0);
+  }
+
+  /// Encrypts a single 1-based [pageNumber] buffer of length [pageSize] in place.
+  static void encryptPageInPlace(
+      Uint8List page, int pageNumber, SqlCipherKeys keys,
+      {Random? random}) {
+    if (pageNumber < 1) throw RangeError.value(pageNumber, 'pageNumber');
+    if (pageNumber == 1) {
+      page.setRange(0, saltBytes, keys.salt);
+    }
+    _cryptPage(page, pageNumber, page.length, keys,
+        encrypt: true, random: random ?? Random.secure(), baseOffset: 0);
+  }
+
   static void _cryptPage(
       Uint8List file, int pageNumber, int pageSize, SqlCipherKeys keys,
-      {required bool encrypt, Random? random}) {
-    final start = (pageNumber - 1) * pageSize;
+      {required bool encrypt, Random? random, int? baseOffset}) {
+    final start = baseOffset ?? (pageNumber - 1) * pageSize;
     final usable = pageSize - reservedBytes;
     final offset = pageNumber == 1 ? saltBytes : 0;
     final size = usable - offset;
@@ -207,7 +230,7 @@ abstract final class SqlCipher {
           keys.hmacKey, file, start + offset, size + ivBytes, pageNumber);
       file.setRange(ivAt + ivBytes, ivAt + reservedBytes, mac);
     } else if (pageNumber == 1) {
-      file.setRange(0, saltBytes, _magic);
+      file.setRange(start, start + saltBytes, _magic);
     }
   }
 
@@ -300,6 +323,12 @@ final class SqlCipherKeys {
   final Uint8List salt;
   final Uint8List encryptionKey;
   final Uint8List hmacKey;
+
+  /// Overwrites key material in memory with zeros.
+  void zeroize() {
+    encryptionKey.fillRange(0, encryptionKey.length, 0);
+    hmacKey.fillRange(0, hmacKey.length, 0);
+  }
 }
 
 /// A plaintext [MutableSqliteDatabase] whose file image is SQLCipher 4.
@@ -365,4 +394,13 @@ final class SqlCipherDatabase {
   /// Encrypts the current plaintext image with the salt from [open] or [create].
   Uint8List encryptedImage({Random? random}) =>
       SqlCipher.encryptKeys(database.exportImage(), _keys, random: random);
+
+  /// Closes the inner database and wipes derived key bytes from memory.
+  Future<void> close() async {
+    try {
+      await database.close();
+    } finally {
+      _keys.zeroize();
+    }
+  }
 }

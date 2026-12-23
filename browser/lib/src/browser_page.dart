@@ -983,20 +983,75 @@ class _BrowserPageState extends State<BrowserPage> {
       if (message != null && message.isNotEmpty) _showMessage(message);
       return;
     }
-    await _openImage(opened.bytes, opened.name, location: opened.location);
+    await _openLaunchedFile(opened);
   }
 
   Future<void> _onLaunched(OpenedFile opened) async {
     if (!mounted || _busy) return;
     if (session.isOpen && !await _confirmDiscard()) return;
-    await _openImage(opened.bytes, opened.name, location: opened.location);
+    await _openLaunchedFile(opened);
+  }
+
+  Future<void> _openLaunchedFile(OpenedFile opened) async {
+    final path = opened.path;
+    if (path != null && path.isNotEmpty) {
+      await _openFilePath(path, opened.name);
+      return;
+    }
+    final bytes = opened.bytes;
+    if (bytes != null) {
+      await _openImage(bytes, opened.name, location: opened.location);
+    }
   }
 
   Future<void> _openRecent(RecentFile file) async {
     if (session.isOpen && !await _confirmDiscard()) return;
     try {
+      final directPath = widget.recents.readablePath(file);
+      if (directPath != null) {
+        await _openFilePath(directPath, file.name);
+        return;
+      }
       final bytes = await widget.recents.read(file);
       await _openImage(bytes, file.name, location: file.location);
+    } catch (error) {
+      _showMessage('$error');
+    }
+  }
+
+  Future<void> _openFilePath(String path, String name) async {
+    await _guard(() async {
+      await session.openFile(path, label: name);
+      if (!mounted) return;
+      setState(() {
+        _selected = null;
+        _slice = TableSlice.empty;
+        _result = null;
+        _notice = session.isReadOnly
+            ? PageNotice(
+                'Opened $name in paged read-only mode (large file)',
+                NoticeKind.ok,
+              )
+            : null;
+        _log.clear();
+        _graphKey = _graphIdentity(path);
+        _graphLayout = {};
+        _sortColumn = null;
+        _sortAscending = true;
+        _searches.clear();
+      });
+    });
+    if (!session.isOpen || session.label != name) return;
+    try {
+      if (session.isReadOnly) {
+        await widget.recents.rememberPath(name: name, path: path);
+      } else {
+        await widget.recents.remember(
+          name: name,
+          bytes: session.exportBytes(),
+          location: path,
+        );
+      }
     } catch (error) {
       _showMessage('$error');
     }
@@ -1037,23 +1092,35 @@ class _BrowserPageState extends State<BrowserPage> {
 
   Future<void> _openDatabase() async {
     if (session.isOpen && !await _confirmDiscard()) return;
-    final picked = await FilePicker.platform.pickFiles(withData: true);
+    final picked = await FilePicker.platform.pickFiles(withData: false);
     if (picked == null || picked.files.isEmpty) return;
     final file = picked.files.single;
+    final path = file.path;
+    if (path != null && path.isNotEmpty) {
+      if (path.startsWith('content:')) {
+        final staged = await LaunchBridge.stageLocation(path);
+        if (staged != null) {
+          await _openFilePath(staged, file.name);
+          return;
+        }
+      } else {
+        await _openFilePath(path, file.name);
+        return;
+      }
+    }
     final bytes = file.bytes;
     if (bytes == null) {
-      _showMessage('This platform did not return the file bytes.');
+      _showMessage('This platform did not return a readable file path.');
       return;
     }
-    final path = file.path;
-    final location =
-        path != null && path.isNotEmpty && !path.startsWith('content:')
-            ? path
-            : null;
-    await _openImage(bytes, file.name, location: location);
+    await _openImage(bytes, file.name);
   }
 
   Future<void> _saveDatabase() async {
+    if (session.isReadOnly) {
+      _showMessage('Large file is open in paged read-only mode.');
+      return;
+    }
     late final Uint8List bytes;
     try {
       bytes = session.exportBytes();

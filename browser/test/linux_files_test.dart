@@ -100,7 +100,7 @@ void main() {
     ]);
     expect(opened.file?.name, 'library.db');
     expect(opened.file?.location, database.absolute.path);
-    expect(String.fromCharCodes(opened.file!.bytes), startsWith('SQLite'));
+    expect(String.fromCharCodes(opened.file!.bytes!), startsWith('SQLite'));
 
     final icon = File('assets/app_icon.png').readAsBytesSync();
     await installLinuxFileAssociation(

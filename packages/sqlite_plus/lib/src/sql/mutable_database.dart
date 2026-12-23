@@ -280,7 +280,8 @@ final class MutableSqliteDatabase {
       return _mainReader!;
     }
     final previous = _mainReader;
-    final reader = await SqliteDatabase.openReadOnly(ByteImageStorage(_image),
+    final reader = await SqliteDatabase.openReadOnly(
+        ByteImageStorage(_image, immutable: true),
         functions: functions);
     _mainReader = reader;
     _mainReaderImage = _image;
@@ -386,6 +387,25 @@ final class MutableSqliteDatabase {
   Future<QueryResult> query(String sql, [List<Object?> parameters = const []]) {
     if (_startsWithRowWrite(sql)) return _queryWrite(sql, parameters);
     return _exclusive(() => _queryUnlocked(sql, parameters));
+  }
+
+  /// Streams rows from a read-only SQL statement without materializing the
+  /// entire result set when the query targets the main database directly.
+  Stream<List<Object?>> queryCursor(String sql,
+      [List<Object?> parameters = const []]) async* {
+    if (!_startsWithRowWrite(sql) && !_tempUsed && _attached.isEmpty) {
+      if (_closed || _failed || _busy) {
+        throw StateError('Database closed or busy');
+      }
+      if (_dirtyMain) _materializeMain();
+      final reader = await _cachedMainReader();
+      yield* reader.queryCursor(sql, parameters);
+      return;
+    }
+    final result = await query(sql, parameters);
+    for (final row in result.rows) {
+      yield row;
+    }
   }
 
   Future<QueryResult> _queryWrite(String sql, List<Object?> parameters) async {

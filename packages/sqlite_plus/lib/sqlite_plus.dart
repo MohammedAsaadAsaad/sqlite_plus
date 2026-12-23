@@ -23,9 +23,13 @@ export 'src/btree/table_image_writer.dart';
 export 'src/sql/mutable_database.dart';
 export 'src/crypto/sqlcipher.dart'
     show SqlCipher, SqlCipherDatabase, SqlCipherKeys;
+export 'src/crypto/sqlcipher_storage.dart' show SqlCipherStorage;
 export 'src/format/wal_snapshot.dart';
 export 'src/pager/image_pager.dart';
 export 'src/pager/wal_pager.dart';
+export 'src/pager/page_pager.dart';
+export 'src/btree/paged_btree_writer.dart';
+export 'src/sql/paged_database.dart';
 
 export 'src/sql/function_registry.dart'
     show

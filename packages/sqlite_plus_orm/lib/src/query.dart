@@ -909,6 +909,37 @@ final class TypedQuery<T> {
         return [for (final row in result.rows) _read(result, row)];
       });
 
+  /// Streams matching rows lazily.
+  ///
+  /// When backed by an in-isolate [MutableSqliteDatabase], streams rows
+  /// directly via [MutableSqliteDatabase.queryCursor] without materializing
+  /// the full result set in memory. Otherwise streams from [toList].
+  Stream<T> stream() async* {
+    registerOrmScalars(connection, [type]);
+    final command = toSql();
+    final engine = connection.engineDatabase;
+    if (engine != null && (_context?.preparedQueryCacheSize ?? 0) == 0) {
+      final columns = [for (final col in type.columns) col.sqlName];
+      await for (final row
+          in engine.queryCursor(command.sql, command.parameters)) {
+        if (row.length != columns.length) {
+          throw const OrmMappingException(
+              'Query row width does not match columns');
+        }
+        final reader = RowReader({
+          for (var index = 0; index < row.length; index++)
+            columns[index]: row[index]
+        });
+        yield (_noTracking ? type.create : _materialize ?? type.create)(reader);
+      }
+      return;
+    }
+    final result = await _run(_rows);
+    for (final row in result.rows) {
+      yield _read(result, row);
+    }
+  }
+
   /// Same as [toList].
   Future<List<T>> select() => toList();
 

@@ -9,3 +9,8 @@ abstract interface class StorageBackend {
   Future<void> sync();
   Future<void> close();
 }
+
+/// Marker interface for immutable/locked storage backends (such as file-backed
+/// read-only stores) whose pages are safe to retain in [ReadOnlyPager]'s LRU
+/// page cache by default.
+abstract interface class CacheableStorageBackend implements StorageBackend {}

@@ -67,6 +67,7 @@ final class InspectedConnection {
       bool Function()? inTransaction,
       InspectorPlanRunner? plan,
       InspectorDiagnosticRunner? diagnostic,
+      InspectorPagerStats Function()? pagerStats,
       String label = 'database'})
       : _query = query,
         _execute = execute,
@@ -74,6 +75,7 @@ final class InspectedConnection {
         _inTransaction = inTransaction,
         _plan = plan,
         _diagnostic = diagnostic,
+        _pagerStats = pagerStats,
         identity = inspector.connection(label);
   factory InspectedConnection.mutable(
           MutableSqliteDatabase database, SqlInspector inspector,
@@ -102,6 +104,40 @@ final class InspectedConnection {
           },
           diagnostic: (sql, args, options) =>
               database.diagnoseQuery(sql, parameters: args, options: options),
+          pagerStats: () => InspectorPagerStats(
+                pagesRead: database.pagesRead,
+                diskPagesRead: database.diskPagesRead,
+                diskPagesWritten: 0,
+                cacheHits: database.cacheHits,
+                cacheMisses: database.cacheMisses,
+                cachedPageCount: database.cachedPageCount,
+                dirtyPageCount: 0,
+              ),
+          label: label);
+  factory InspectedConnection.paged(
+          PagedSqliteDatabase database, SqlInspector inspector,
+          {String label = 'paged'}) =>
+      InspectedConnection(
+          inspector: inspector,
+          query: database.query,
+          execute: database.execute,
+          close: database.close,
+          inTransaction: () => database.inTransaction,
+          plan: (sql, args) async {
+            _selectOnly(sql);
+            return InspectorPlan._(await database.explain(sql, args));
+          },
+          diagnostic: (sql, args, options) =>
+              database.diagnoseQuery(sql, parameters: args, options: options),
+          pagerStats: () => InspectorPagerStats(
+                pagesRead: database.pagesRead,
+                diskPagesRead: database.diskPagesRead,
+                diskPagesWritten: database.diskPagesWritten,
+                cacheHits: database.cacheHits,
+                cacheMisses: database.cacheMisses,
+                cachedPageCount: database.cachedPageCount,
+                dirtyPageCount: database.dirtyPageCount,
+              ),
           label: label);
   final SqlInspector inspector;
   final InspectorConnection identity;
@@ -111,7 +147,12 @@ final class InspectedConnection {
   final bool Function()? _inTransaction;
   final InspectorPlanRunner? _plan;
   final InspectorDiagnosticRunner? _diagnostic;
+  final InspectorPagerStats Function()? _pagerStats;
   bool get inTransaction => _inTransaction?.call() ?? false;
+
+  /// Optional live page-cache and I/O counters for read-only or paged engines.
+  InspectorPagerStats? get pagerStats => _pagerStats?.call();
+
   Future<QueryResult> query(String sql,
           [List<Object?> parameters = const []]) =>
       inspector.measure(sql, parameters, InspectorOperation.query,
@@ -190,4 +231,7 @@ extension SqlInspectorConnections on SqlInspector {
   InspectedConnection readOnly(SqliteDatabase database,
           {String label = 'read-only'}) =>
       InspectedConnection.readOnly(database, this, label: label);
+  InspectedConnection paged(PagedSqliteDatabase database,
+          {String label = 'paged'}) =>
+      InspectedConnection.paged(database, this, label: label);
 }

@@ -4220,3 +4220,63 @@ profiling, archived intermediate runs and limits: benchmark_results/jobs_perform
 Current workspace depends on these unreleased core fixes; before independent Jobs
 publication, release the core fixes and raise the dependency floor appropriately.
 No push, merge or publication performed.
+
+
+## Large-Database Paged Engine & Core Hardening (`feat/large-db-paged-engine`)
+
+Implemented Phases 0–5 of `docs/plans/LARGE_DB_AND_CORE_ARCHITECTURE.md` in Pure Dart
+(zero FFI, native SQLite, WASM, or platform-channel DB execution) to eliminate OOM
+crashes on 1 GB+ mobile databases and improve both file and memory query performance.
+
+### Summary of changes
+- **Phase 0 (Stabilization):** Fixed Windows path-separator/lock handling in
+  `sqlite_plus_branch` (`FileBranchStore`), fixed OPFS/IndexedDB bugs in
+  `browser_store_web.dart`, added `loopbackLease` (default `false` on Android and
+  Windows) plus in-isolate `_openPaths` guard in `DatabaseOwner` / `openDatabase`,
+  and formatted `tool/optimizer_benchmark/early_stop_probe.dart`.
+- **Phase 1 (Paged read engine & Flutter Browser 1 GB+):** Added bounded LRU page
+  cache + header/validation caching + zero-copy `sublistView` fast paths to
+  `ReadOnlyPager`; replaced full-file `_readFully` sidecar reads in
+  `OfficialFileStorage` with streaming page-level `-wal` and hot `-journal`
+  overlays (removing the 64 MiB default cap); added O(log K) binary search on
+  validated pages in `BtreeReader.findRowid` and streaming `PRAGMA integrity_check`
+  / `quick_check` for `> 64 MiB` databases (fixing `PRAGMA foreign_key_check(table)`
+  argument parsing); upgraded `browser/` to `FilePicker(..., withData: false)`,
+  64 KiB Android `content://` streaming, zero-copy `RecentStore.rememberPath`,
+  keyset `afterRowid` paging, and `BrowserSession.openFile` (`openReadOnlyFile` /
+  `openPagedDatabase`).
+- **Phase 2 & 3 (Page-level R/W engine & streaming):** Added `MutablePagePager`,
+  `PagedMemoryStorage`, `PagedBtreeWriter`, `PagedSqliteDatabase`, and
+  `openPagedDatabase` with O(log N) rowid/index mutations, leaf/interior/root splits,
+  empty-leaf pruning back to freelist, overflow chains, O(dirty) savepoints, and
+  official SQLite 3.53.1 rollback-journal crash recovery; exposed `queryCursor` on
+  `SqliteDatabase`, `MutableSqliteDatabase`, and `PagedSqliteDatabase` plus
+  `SqliteDatabase.maxQueryRows`.
+- **Phase 4 (Ecosystem & streaming SQLCipher):** Added page-level streaming
+  `SqlCipherStorage` + `openReadOnlySqlCipherFile`, `SqlCipherKeys.zeroize()`,
+  `SqlCipherDatabase.close()`, atomic temp-file-rename `saveSqlCipher`, ORM
+  `TypedQuery.stream()`, and Inspector `InspectedConnection.paged` / `InspectorPagerStats`.
+
+### Real verification & benchmarks (`benchmark_results/paged_engine/`)
+- **Real 1.018 GiB official SQLite 3.53.1 database (Linux x64 AOT, Dart 3.14.0):**
+  - `openReadOnlyFile`: 1.328 ms (1 disk page), schema 0.635 ms, keyset browse
+    start/mid/end 15.9 / 13.0 / 14.0 ms, cold lookup 1.904 ms (2 pages), warm lookup
+    0.297 ms (0 pages, 4 cache hits), secondary index seek 4.436 ms (3 pages).
+  - Uncheckpointed `-wal` overlay (20.6 KiB `-wal` on 1.018 GiB DB): open 2.660 ms,
+    11 disk pages read, Peak RSS (`VmHWM`) **11.45 MiB**, all 4 pending WAL rows visible.
+  - In-place `openPagedDatabase`: open 7.574 ms; `BEGIN; UPDATE + INSERT + DELETE; COMMIT;`
+    in **27.263 ms** reading 14 pages and writing **9 of 266,871 pages**, Peak RSS
+    **11.66 MiB**; pinned SQLite 3.53.1 `PRAGMA quick_check = ok` and all mutated rows verified.
+- **Paired before/after AOT benchmarks (`90d9327` vs candidate, 5 alternating fresh pairs):**
+  - `memory_point_lookup_2000`: 946.116 -> 313.948 ms (**3.01×**, -66.82%)
+  - `memory_range_scan_200x100`: 836.478 -> 771.391 ms (**1.08×**, -7.78%)
+  - `file_point_lookup_1000`: 1,052.304 -> 173.534 ms (**6.06×**, -83.51%)
+  - `file_index_seek_500`: 856.627 -> 596.866 ms (**1.44×**, -30.32%)
+  - `mutable_insert2k_query500`: 443.905 -> 410.526 ms (**1.08×**, -7.52%)
+- **Tests & checks:** `dart format` clean (0 diffs), `dart analyze --fatal-infos packages tool`
+  clean (0 issues), all 26 fixture checksums verified, Web JS compile + VM/Node optimizer
+  assertions passed, **10,823** core tests passed (1 skipped: missing `sqlcipher` CLI),
+  **746** tests across all 12 add-on packages passed, **58** Flutter browser tests passed
+  (1 unrun: missing `desktop-file-validate` CLI). Physical mobile devices, Windows/macOS CI,
+  and live browser OPFS/IndexedDB runs remain unverified in this VM. No push, merge to `main`,
+  or pub.dev publication performed.

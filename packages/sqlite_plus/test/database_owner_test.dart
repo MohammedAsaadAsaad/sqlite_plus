@@ -224,4 +224,34 @@ void main() {
       await owner.close();
     }
   });
+  test(
+      'loopbackLease false opens without sockets and still blocks duplicate same-isolate open',
+      () async {
+    final path = provision(wal: false);
+    final owner = await DatabaseOwner.open(path,
+        directoryEntriesDurable: true, loopbackLease: false);
+    try {
+      await expectLater(
+          DatabaseOwner.open(path,
+              directoryEntriesDurable: true, loopbackLease: false),
+          throwsStateError);
+      await owner.client.execute("UPDATE notes SET value='mobile' WHERE id=1");
+      expect(
+          (await owner.client.query('SELECT value FROM notes WHERE id=1')).rows,
+          [
+            ['mobile']
+          ]);
+    } finally {
+      await owner.close();
+    }
+    // Reopening after close succeeds and persists changes.
+    final reopened = await openDatabase(path, loopbackLease: false);
+    try {
+      final rows =
+          await reopened.query('notes', where: 'id = ?', whereArgs: [1]);
+      expect(rows.single['value'], 'mobile');
+    } finally {
+      await reopened.close();
+    }
+  });
 }

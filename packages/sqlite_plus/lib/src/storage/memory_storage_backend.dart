@@ -6,6 +6,24 @@ import 'storage_backend.dart';
 final class MemoryStorageBackend implements StorageBackend {
   Uint8List _bytes = Uint8List(0);
   bool _closed = false;
+  int _mutationCount = 0;
+
+  /// Incremented on every [write], [truncate], or [close] so trusted readers
+  /// can safely invalidate cached page metadata without defensive copying.
+  int get mutationCount => _mutationCount;
+
+  /// Zero-copy read-only slice over private backing bytes for trusted pagers.
+  ///
+  /// Callers MUST NOT mutate the returned view.
+  Uint8List viewRange(int offset, int size) {
+    _ensureOpen();
+    _checkOffset(offset);
+    final end = offset + size;
+    if (end > _bytes.length) {
+      throw const FormatException('Truncated database read');
+    }
+    return Uint8List.sublistView(_bytes, offset, end);
+  }
 
   void _ensureOpen() {
     if (_closed) throw StateError('Storage is closed');
@@ -39,6 +57,7 @@ final class MemoryStorageBackend implements StorageBackend {
       _bytes = grown;
     }
     _bytes.setRange(offset, end, bytes);
+    _mutationCount++;
   }
 
   @override
@@ -49,6 +68,7 @@ final class MemoryStorageBackend implements StorageBackend {
     final copied = size < _bytes.length ? size : _bytes.length;
     resized.setRange(0, copied, _bytes);
     _bytes = resized;
+    _mutationCount++;
   }
 
   @override
@@ -66,14 +86,19 @@ final class MemoryStorageBackend implements StorageBackend {
   Future<void> close() async {
     _closed = true;
     _bytes = Uint8List(0);
+    _mutationCount++;
   }
 }
 
 /// Read-only view of an existing image. Reads alias [bytes]; close does not
 /// release or clear that buffer. Writes and truncation fail.
 final class ByteImageStorage implements StorageBackend {
-  ByteImageStorage(this.bytes);
+  ByteImageStorage(this.bytes, {this.immutable = false});
   final Uint8List bytes;
+
+  /// True when the caller guarantees [bytes] will never be mutated externally
+  /// while this storage is open, allowing pagers to cache decoded headers.
+  final bool immutable;
   bool _closed = false;
 
   void _ensureOpen() {

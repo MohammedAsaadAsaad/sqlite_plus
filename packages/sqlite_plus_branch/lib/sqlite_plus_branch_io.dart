@@ -24,9 +24,11 @@ final class FileBranchStore {
       {int maxArchiveBytes = 96 * 1024 * 1024 + 16384}) async {
     if (maxArchiveBytes < 1) throw ArgumentError.value(maxArchiveBytes);
     final lockFile = File('$path.lock').absolute;
-    final canonical = await lockFile.exists()
+    final leaf = lockFile.path.split(RegExp(r'[/\\]')).last;
+    final resolved = await lockFile.exists()
         ? await lockFile.resolveSymbolicLinks()
-        : '${await lockFile.parent.resolveSymbolicLinks()}${Platform.pathSeparator}${lockFile.path.split(Platform.pathSeparator).last}';
+        : '${await lockFile.parent.resolveSymbolicLinks()}${Platform.pathSeparator}$leaf';
+    final canonical = Platform.isWindows ? resolved.toLowerCase() : resolved;
     // Check before opening a second descriptor: closing any descriptor for the
     // same POSIX inode can release this process's advisory locks.
     if (!_leases.add(canonical)) {
@@ -38,6 +40,14 @@ final class FileBranchStore {
       await lock.lock(FileLock.exclusive, 0, 1);
       return FileBranchStore._(
           File(path).absolute.path, lock, canonical, maxArchiveBytes);
+    } on FileSystemException catch (error) {
+      _leases.remove(canonical);
+      await lock?.close();
+      final code = error.osError?.errorCode;
+      if (code == 11 || code == 13 || code == 32 || code == 33 || code == 35) {
+        throw const BranchException('Checkpoint path already locked');
+      }
+      rethrow;
     } catch (_) {
       _leases.remove(canonical);
       await lock?.close();
@@ -138,9 +148,15 @@ final class FileBranchStore {
   }
 
   Future<void> close() => _run(() async {
-        await _lock.unlock(0, 1);
-        await _lock.close();
-        _leases.remove(_lease);
-        _closed = true;
+        try {
+          try {
+            await _lock.unlock(0, 1);
+          } finally {
+            await _lock.close();
+          }
+        } finally {
+          _leases.remove(_lease);
+          _closed = true;
+        }
       });
 }

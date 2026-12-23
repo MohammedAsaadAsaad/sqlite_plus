@@ -5,7 +5,7 @@ import 'storage_backend.dart';
 
 /// Read-only file access, with serialized seek/read operations. No file locking;
 /// callers must supply a stable copy without a hot journal or uncheckpointed WAL.
-final class ReadOnlyFileStorageBackend implements StorageBackend {
+final class ReadOnlyFileStorageBackend implements CacheableStorageBackend {
   ReadOnlyFileStorageBackend._(this._file);
   final RandomAccessFile _file;
   Future<void> _pending = Future.value();

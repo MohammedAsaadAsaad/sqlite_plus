@@ -119,9 +119,13 @@ That scans `lib/` for every public `@DbEntity`, writes each `name.orm.g.dart`, a
 | Separate delete | 1.777 s | 13.2 ms | 135× |
 | Delete all | 1.4 ms | 159 µs | 8.8× |
 
-On a file, search was 142×, a point lookup 104×, and `VACUUM` 175×.
+On a file, search was 142×, a point lookup 104×, and `VACUUM` 175×. *(Note: the 1,000-row table above compared `sqlite_plus` against spawning the external CLI per batch; for paired engine-vs-engine AOT measurements and real 1.0+ GiB file experiments with Peak RSS, see [`benchmark_results/paged_engine/README.md`](benchmark_results/paged_engine/README.md).)*
 
 ![File, 1,000 rows. Bar length is measured time.](packages/sqlite_plus/doc/bench-file.png)
+
+### Large files (1 GB+ with bounded RAM)
+
+`openReadOnlyFile` streams pages directly from disk through a bounded LRU page cache (default 2,048 pages ≈ 8 MiB) with page-level `-wal` and hot `-journal` overlays — no 64 MiB cap and no full-file load. `openPagedDatabase` provides in-place page-level transactions, savepoints, secondary index maintenance, and official SQLite 3.53.1 rollback-journal crash recovery directly on multi-gigabyte files. `openReadOnlySqlCipherFile` streams encrypted SQLCipher 4 files page-by-page. On Linux x64 AOT against a real **1.018 GiB** (266,871-page) SQLite 3.53.1 database, read-only open took 1.33 ms (1 disk page), WAL overlay open took 2.66 ms at 11.45 MiB Peak RSS, and an in-place `UPDATE` + `INSERT` + `DELETE` transaction committed in 27.26 ms writing 9 pages at 11.66 MiB Peak RSS (`PRAGMA quick_check = ok`).
 
 ## SQL
 
@@ -172,8 +176,10 @@ The package pages are [sqlite_plus](https://pub.dev/packages/sqlite_plus), [sqli
 | [`sqlite_plus_changes`](packages/sqlite_plus_changes) · [pub.dev](https://pub.dev/packages/sqlite_plus_changes) | A key log of inserts, updates, and deletes, with a durable consumer checkpoint |
 | [`sqlite_plus_sync`](packages/sqlite_plus_sync) · [pub.dev](https://pub.dev/packages/sqlite_plus_sync) | An explicit push and pull, with a durable outbox and stored conflicts |
 | [`sqlite_plus_reactive`](packages/sqlite_plus_reactive) · [pub.dev](https://pub.dev/packages/sqlite_plus_reactive) | `watch` on the current rows, shared by every listener of the same query |
-| [`sqlite_plus_inspector`](packages/sqlite_plus_inspector) · [pub.dev](https://pub.dev/packages/sqlite_plus_inspector) | In-memory timing of the SQL you send through its wrapper |
-| [`browser`](browser) | Flutter browser for a database image on phone and desktop |
+| [`sqlite_plus_inspector`](packages/sqlite_plus_inspector) · [pub.dev](https://pub.dev/packages/sqlite_plus_inspector) | In-memory timing, query plans, diagnostics, and optional pager cache stats |
+| [`sqlite_plus_branch`](packages/sqlite_plus_branch) | Isolated database branches, three-way diffs, and atomic merge receipts (unreleased) |
+| [`sqlite_plus_jobs`](packages/sqlite_plus_jobs) | Embedded durable job queues with leases, retries, and atomic enqueue (unreleased) |
+| [`browser`](browser) | Flutter browser supporting both small in-memory images and 1 GB+ paged files on phone and desktop |
 
 | You want | Command |
 |---|---|

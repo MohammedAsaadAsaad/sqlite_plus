@@ -1,0 +1,94 @@
+{
+  "environment": {
+    "dart": "Dart SDK version: 3.14.0 (stable) (Wed Nov 4 16:28:39 2026 -0800) on \"linux_x64\"",
+    "oracleSqlite": "3.53.1 2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9 (64-bit)",
+    "platform": "linux-x64-aot"
+  },
+  "readonly": {
+    "mode": "readonly",
+    "fileBytes": 1093095424,
+    "fileGiB": 1.018,
+    "totalPages": 266869,
+    "maxCachedPages": 1024,
+    "openMs": 1.328,
+    "openDiskPages": 1,
+    "schemaCount": 2,
+    "schemaMs": 0.635,
+    "firstPageRows": 50,
+    "firstPageMs": 15.898,
+    "midPageFirstId": "132501",
+    "midPageRows": 50,
+    "midPageMs": 12.956,
+    "endPageFirstId": "264951",
+    "endPageRows": 50,
+    "endPageMs": 14.026,
+    "coldLookupTag": "tag-200000",
+    "coldLookupMs": 1.904,
+    "coldLookupDiskPages": 2,
+    "warmLookupTag": "tag-200000",
+    "warmLookupMs": 0.297,
+    "warmLookupDiskPages": 0,
+    "warmLookupCacheHits": 4,
+    "indexSeekId": "199999",
+    "indexSeekMs": 4.436,
+    "indexSeekDiskPages": 3,
+    "cursor10kRows": 10000,
+    "cursor10kMs": 2119.676,
+    "totalDiskPagesRead": 10188,
+    "totalCacheHits": 12,
+    "totalCacheMisses": 10188,
+    "cachedPageCount": 1024,
+    "memory": {
+      "vmHwmMiB": 82.56,
+      "vmRssMiB": 54.18,
+      "processMaxRssMiB": 82.56,
+      "processCurrentRssMiB": 54.18
+    }
+  },
+  "walOverlay": {
+    "mode": "wal",
+    "fileBytes": 1093099520,
+    "fileGiB": 1.018,
+    "walBytes": 20632,
+    "openMs": 2.66,
+    "row1Tag": "wal-row-1",
+    "row132500Tag": "wal-row-132500",
+    "row265000Tag": "wal-row-265000",
+    "row265001Tag": "wal-row-265001",
+    "totalDiskPagesRead": 11,
+    "cachedPageCount": 11,
+    "memory": {
+      "vmHwmMiB": 11.45,
+      "vmRssMiB": 11.45,
+      "processMaxRssMiB": 11.23,
+      "processCurrentRssMiB": 11.48
+    }
+  },
+  "readWrite": {
+    "mode": "readwrite",
+    "fileBytes": 1093099520,
+    "fileGiB": 1.018,
+    "totalPages": 266871,
+    "openMs": 7.574,
+    "txUpdateInsertDeleteMs": 27.263,
+    "txDiskPagesRead": 14,
+    "txDiskPagesWritten": 9,
+    "updatedTag": "tag-updated-132500",
+    "insertedIdByIndex": "265002",
+    "deletedRowCount": 0,
+    "cachedPageCount": 17,
+    "memory": {
+      "vmHwmMiB": 11.66,
+      "vmRssMiB": 11.66,
+      "processMaxRssMiB": 11.44,
+      "processCurrentRssMiB": 11.7
+    }
+  },
+  "oracleVerification": {
+    "quickCheck": "ok",
+    "updatedRowById": "132500|tag-updated-132500",
+    "updatedRowByIndex": "132500|tag-updated-132500",
+    "insertedRowByIndex": "265002|tag-inserted-265002",
+    "deletedRowCount": "0"
+  }
+}

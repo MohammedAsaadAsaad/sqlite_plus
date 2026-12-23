@@ -120,4 +120,43 @@ Future<void> main(List<String> args) async {
     await expectLater(small.save(branch), throwsA(isA<BranchException>()));
     await small.close();
   });
+
+  test('cross-process lock contention throws BranchException cleanly',
+      () async {
+    final holder = File('${dir.path}/holder.dart');
+    await holder.writeAsString('''
+import 'dart:async';
+import 'dart:io';
+import 'package:sqlite_plus_branch/sqlite_plus_branch_io.dart';
+Future<void> main(List<String> args) async {
+  final store = await FileBranchStore.open(args.single);
+  stdout.writeln('LOCKED');
+  await stdin.first;
+  await store.close();
+}
+''');
+    final config = Platform.packageConfig!;
+    final process = await Process.start(
+        Platform.resolvedExecutable, ['--packages=$config', holder.path, path]);
+    try {
+      final ready = await process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first
+          .timeout(const Duration(seconds: 15));
+      expect(ready, 'LOCKED');
+      await expectLater(
+          FileBranchStore.open(path), throwsA(isA<BranchException>()));
+    } finally {
+      process.stdin.writeln('quit');
+      await process.stdin.close();
+      await process.exitCode.timeout(const Duration(seconds: 10),
+          onTimeout: () {
+        process.kill();
+        return -1;
+      });
+    }
+    final after = await FileBranchStore.open(path);
+    await after.close();
+  });
 }

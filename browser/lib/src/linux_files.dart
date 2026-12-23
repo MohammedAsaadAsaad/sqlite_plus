@@ -53,15 +53,18 @@ Future<LinuxOpen> openedSqliteArgument(List<String> args) async {
     final named = sqliteExtension(path);
     if (!named && !await _sqliteHeader(file)) continue;
     try {
-      final bytes = await file.readAsBytes();
-      if (bytes.isEmpty) {
+      if (stat.size == 0) {
         return LinuxOpen.message('The file is empty.');
       }
+      final absolute = file.absolute.path;
+      final bytes =
+          stat.size <= 16 * 1024 * 1024 ? await file.readAsBytes() : null;
       return LinuxOpen.file(
         OpenedFile(
-          name: _baseName(file.absolute.path),
+          name: _baseName(absolute),
           bytes: bytes,
-          location: file.absolute.path,
+          path: absolute,
+          location: absolute,
         ),
       );
     } on FileSystemException catch (error) {

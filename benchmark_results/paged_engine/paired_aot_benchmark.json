@@ -1,0 +1,109 @@
+{
+  "baselineCommit": "90d9327",
+  "candidateBranch": "feat/large-db-paged-engine",
+  "pairs": 5,
+  "mode": "alternating-fresh-aot-processes",
+  "dartVersion": "Dart SDK version: 3.14.0 (stable) (Wed Nov 4 16:28:39 2026 -0800) on \"linux_x64\"",
+  "summary": {
+    "memory_point_lookup_2000_ms": {
+      "baseline_90d9327_median_ms": 946.116,
+      "candidate_median_ms": 313.948,
+      "speedup_x": 3.01,
+      "delta_pct": -66.82,
+      "baseline_runs_ms": [
+        890.952,
+        1076.566,
+        946.116,
+        992.057,
+        912.923
+      ],
+      "candidate_runs_ms": [
+        322.325,
+        303.263,
+        306.71,
+        313.948,
+        317.653
+      ]
+    },
+    "memory_range_scan_200x100_ms": {
+      "baseline_90d9327_median_ms": 836.478,
+      "candidate_median_ms": 771.391,
+      "speedup_x": 1.08,
+      "delta_pct": -7.78,
+      "baseline_runs_ms": [
+        810.278,
+        882.332,
+        828.04,
+        881.814,
+        836.478
+      ],
+      "candidate_runs_ms": [
+        787.271,
+        762.817,
+        749.042,
+        775.148,
+        771.391
+      ]
+    },
+    "file_point_lookup_1000_ms": {
+      "baseline_90d9327_median_ms": 1052.304,
+      "candidate_median_ms": 173.534,
+      "speedup_x": 6.06,
+      "delta_pct": -83.51,
+      "baseline_runs_ms": [
+        1044.799,
+        1052.304,
+        1048.63,
+        1125.117,
+        1057.342
+      ],
+      "candidate_runs_ms": [
+        179.787,
+        171.871,
+        171.649,
+        182.836,
+        173.534
+      ]
+    },
+    "file_index_seek_500_ms": {
+      "baseline_90d9327_median_ms": 856.627,
+      "candidate_median_ms": 596.866,
+      "speedup_x": 1.44,
+      "delta_pct": -30.32,
+      "baseline_runs_ms": [
+        851.419,
+        856.819,
+        856.627,
+        853.28,
+        861.848
+      ],
+      "candidate_runs_ms": [
+        608.793,
+        590.45,
+        596.866,
+        596.104,
+        603.671
+      ]
+    },
+    "mutable_insert2k_query500_ms": {
+      "baseline_90d9327_median_ms": 443.905,
+      "candidate_median_ms": 410.526,
+      "speedup_x": 1.08,
+      "delta_pct": -7.52,
+      "baseline_runs_ms": [
+        477.424,
+        467.15,
+        443.905,
+        431.58,
+        441.58
+      ],
+      "candidate_runs_ms": [
+        444.582,
+        402.233,
+        410.415,
+        435.207,
+        410.526
+      ]
+    }
+  }
+}

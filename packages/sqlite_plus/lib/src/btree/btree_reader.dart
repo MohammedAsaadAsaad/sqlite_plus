@@ -34,8 +34,16 @@ final class BtreeReader {
   }
   final ReadOnlyPager pager;
   final void Function(int pageNumber)? onPageRead;
-  Future<Uint8List> _readPage(int number) async {
-    final result = await pager.readPage(number);
+
+  Future<Uint8List> _readPageView(int number) async {
+    final result = await pager.readPageView(number);
+    onPageRead?.call(number);
+    return result;
+  }
+
+  Future<(Uint8List, BtreePageHeader, CachedPageMeta)> _readBtreePage(
+      int number) async {
+    final result = await pager.readBtreePage(number);
     onPageRead?.call(number);
     return result;
   }
@@ -43,6 +51,9 @@ final class BtreeReader {
   final int maxPayloadBytes;
 
   /// Descends separator keys to a single rowid without scanning other leaves.
+  ///
+  /// Uses O(log K) binary search on cached, already-validated pages and runs
+  /// full corruption/overlap checks on uncached or first-visited pages.
   Future<BtreeRecord?> findRowid(int rootPage, BigInt key) async {
     final used = <int>{};
     var number = rootPage;
@@ -52,12 +63,74 @@ final class BtreeReader {
       if (!used.add(number)) {
         throw const FormatException('Repeated search page');
       }
-      final bytes = await _readPage(number);
-      final header = BtreePageHeader.decode(bytes,
-          database: pager.header, pageNumber: number);
+      final (bytes, header, meta) = await _readBtreePage(number);
       if (!header.isTable) {
         throw const FormatException('Rowid lookup requires a table B-tree');
       }
+      if (meta.tableValidated) {
+        final offsets = header.cellOffsets;
+        final count = offsets.length;
+        if (header.isLeaf) {
+          var lo = 0;
+          var hi = count - 1;
+          while (lo <= hi) {
+            final mid = (lo + hi) >> 1;
+            final cell = SqliteByteReader(bytes,
+                offset: offsets[mid], end: pager.header.usableSize);
+            final size = cell.varint();
+            final rowid = cell.varint().toSigned(64);
+            if (rowid == key) {
+              final data =
+                  await _payload(cell, size, tableLeaf: true, used: used);
+              return BtreeRecord._(
+                  key,
+                  RecordCodec.decode(data,
+                      encoding: pager.header.textEncoding));
+            }
+            if (rowid < key) {
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          return null;
+        }
+        // Interior table page: find smallest index where separator >= key.
+        var lo = 0;
+        var hi = count;
+        while (lo < hi) {
+          final mid = (lo + hi) >> 1;
+          final cell = SqliteByteReader(bytes,
+              offset: offsets[mid] + 4, end: pager.header.usableSize);
+          final rowid = cell.varint().toSigned(64);
+          if (key <= rowid) {
+            hi = mid;
+          } else {
+            lo = mid + 1;
+          }
+        }
+        if (lo < count) {
+          final cell = SqliteByteReader(bytes,
+              offset: offsets[lo], end: pager.header.usableSize);
+          final left = cell.uint32();
+          upper = cell.varint().toSigned(64);
+          if (lo > 0) {
+            final prev = SqliteByteReader(bytes,
+                offset: offsets[lo - 1] + 4, end: pager.header.usableSize);
+            lower = prev.varint().toSigned(64);
+          }
+          number = left;
+        } else {
+          if (count > 0) {
+            final prev = SqliteByteReader(bytes,
+                offset: offsets[count - 1] + 4, end: pager.header.usableSize);
+            lower = prev.varint().toSigned(64);
+          }
+          number = header.rightmostChild!;
+        }
+        continue;
+      }
+
       var child = header.rightmostChild;
       var selected = false;
       BigInt? previous = lower;
@@ -106,6 +179,7 @@ final class BtreeReader {
         previous = rowid;
       }
       _validateRanges(bytes, header, ranges);
+      meta.tableValidated = true;
       if (header.isLeaf) {
         if (match == null) return null;
         final data =
@@ -164,9 +238,7 @@ final class BtreeReader {
       if (!used.add(node.number)) {
         throw const FormatException('Repeated B-tree or overflow page');
       }
-      final bytes = await _readPage(node.number);
-      final header = BtreePageHeader.decode(bytes,
-          database: pager.header, pageNumber: node.number);
+      final (bytes, header, _) = await _readBtreePage(node.number);
       if (header.isTable != node.table) {
         throw const FormatException('Mixed table/index B-tree');
       }
@@ -271,7 +343,7 @@ final class BtreeReader {
       if (!used.add(next)) {
         throw const FormatException('Repeated overflow or B-tree page');
       }
-      final page = await _readPage(next);
+      final page = await _readPageView(next);
       next = ByteData.sublistView(page).getUint32(0);
       final count = math.min(length - copied, usable - 4);
       result.setRange(copied, copied + count, page, 4);
