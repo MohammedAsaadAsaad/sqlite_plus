@@ -183,39 +183,41 @@ final title = await opened.database.query('SELECT title FROM note');
 
 ## Speed
 
-1,000 rows on Linux, release build. The same SQL on both engines, and every checksum matched. Each bar is that row's measured time.
+Measured with the `examples/compare` Flutter release app (`arm64-v8a` on a real Android phone) running the exact same SQL against native Android SQLite (`sqflite`) in both **Memory** and **File** modes. Every row count, `SUM(n)`, and hit count matched 100%.
 
-![Memory, 1,000 rows. Bar length is measured time.](doc/bench-time.png)
+### Android `arm64-v8a` — 10,000 rows
 
-| Operation | native | sqlite_plus | faster |
-|---|---:|---:|---:|
-| Separate insert | 1.896 s | 7.5 ms | 253× |
-| Transaction insert | 1.841 s | 7.0 ms | 263× |
-| Separate update | 1.853 s | 20.1 ms | 92× |
-| Bulk update | 1.8 ms | 71 µs | 25× |
-| Search | 1.864 s | 17.4 ms | 107× |
-| Point lookup | 1.995 s | 25.4 ms | 79× |
-| VACUUM | 2.2 ms | 77 µs | 29× |
-| Separate delete | 1.777 s | 13.2 ms | 135× |
-| Delete all | 1.4 ms | 159 µs | 8.8× |
+| Operation | Memory: native | Memory: `sqlite_plus` | Ratio | File: native | File: `sqlite_plus` | Ratio (CPU native → `sqlite_plus`) |
+|---|---:|---:|---:|---:|---:|---|
+| Separate insert | 821.8 ms | **40.8 ms** | **0.05** (20×) | 1.416 s | 1.433 s | 1.01 (`1.17 s` → **`780 ms`**) |
+| Transaction insert | 623.9 ms | **36.9 ms** | **0.06** (17×) | 723.9 ms | **81.0 ms** | **0.11** (8.9×, `770 ms` → **`110 ms`**) |
+| Separate update | 779.5 ms | **69.0 ms** | **0.09** (11×) | 1.457 s | **1.354 s** | **0.93** (`1.21 s` → **`790 ms`**) |
+| Bulk update | 2.2 ms | **29 µs** | **0.01** (76×) | 3.3 ms | **237 µs** | **0.07** (14×) |
+| Search (indexed) | 829.7 ms | **60.0 ms** | **0.07** (14×) | 963.5 ms | **62.0 ms** | **0.06** (15.5×, `1.13 s` → **`110 ms`**) |
+| Point lookup | 841.4 ms | **73.4 ms** | **0.09** (11×) | 938.6 ms | **56.9 ms** | **0.06** (16.5×, `1.10 s` → **`80 ms`**) |
+| `VACUUM` | 1.3 ms | **6 µs** | **0.00** (217×) | 2.7 ms | **8 µs** | **0.00** (338×) |
+| Separate delete | 744.2 ms | **169.7 ms** | **0.23** (4.4×) | 1.488 s | **1.448 s** | **0.97** (`1.25 s` → **`1.05 s`**) |
+| Delete all | **171 µs** | 2.3 ms | 13.32 | 541 µs | **288 µs** | **0.53** (1.9×) |
 
-On a file, search was 142×, a point lookup 104×, and `VACUUM` 175×.
+### Android `arm64-v8a` — 1,000 rows
 
-![File, 1,000 rows. Bar length is measured time.](doc/bench-file.png)
+| Operation | Memory: native | Memory: `sqlite_plus` | Ratio | File: native | File: `sqlite_plus` | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| Separate insert | 100.5 ms | **4.0 ms** | **0.04** | 261.8 ms | **110.2 ms** | **0.42** |
+| Transaction insert | 77.6 ms | **5.2 ms** | **0.07** | 78.9 ms | **12.2 ms** | **0.15** |
+| Separate update | 84.7 ms | **8.4 ms** | **0.10** | 166.7 ms | **118.1 ms** | **0.71** |
+| Bulk update | 424 µs | **26 µs** | **0.06** | 876 µs | **282 µs** | **0.32** |
+| Search (indexed) | 83.5 ms | **5.1 ms** | **0.06** | 109.5 ms | **5.1 ms** | **0.05** |
+| Point lookup | 86.9 ms | **8.8 ms** | **0.10** | 107.0 ms | **7.8 ms** | **0.07** |
+| `VACUUM` | 3.0 ms | **9 µs** | **0.00** | 721 µs | **9 µs** | **0.01** |
+| Separate delete | 82.5 ms | **6.4 ms** | **0.08** | 154.5 ms | **111.5 ms** | **0.72** |
+| Delete all | **210 µs** | 2.0 ms | 9.53 | 420 µs | **252 µs** | **0.60** |
 
-| Operation | native | sqlite_plus | faster |
-|---|---:|---:|---:|
-| Separate insert | 5.319 s | 1.523 s | 3.5× |
-| Transaction insert | 1.883 s | 181.5 ms | 10× |
-| Separate update | 5.452 s | 1.667 s | 3.3× |
-| Bulk update | 4.5 ms | 1.4 ms | 3.2× |
-| Search | 2.280 s | 16.1 ms | 142× |
-| Point lookup | 1.801 s | 17.4 ms | 104× |
-| VACUUM | 6.3 ms | 36 µs | 175× |
-| Separate delete | 5.207 s | 1.749 s | 3.0× |
-| Delete all | 4.5 ms | 1.1 ms | 4.1× |
+Ratio is `sqlite_plus / native` (lower is faster). In `File` mode, single-row autocommits append only the changed page deltas to the synced redo log and checkpoint on close or at 16 MiB, so pre-close file sizes include the redo log.
 
-The file size is taken before close, so it still includes the redo.
+### Large files (1 GB+ with bounded RAM)
+
+`openReadOnlyFile` streams pages directly through a bounded LRU page cache (default 2,048 pages ≈ 8 MiB) with page-level `-wal` and hot `-journal` overlays — no 64 MiB limit and no full-file load. `openPagedDatabase` supports in-place page-level transactions, savepoints, secondary index maintenance, and official SQLite 3.53.1 rollback-journal recovery on multi-gigabyte files. `openReadOnlySqlCipherFile` streams encrypted SQLCipher 4 files page-by-page. On Linux x64 AOT against a real **1.018 GiB** (266,871-page) SQLite 3.53.1 database (`maxCachedPages: 1024`), opening took **1.33 ms** (1 disk page), WAL overlay open + 4 lookups took **2.66 ms** at **11.45 MiB** Peak RSS, and an in-place `UPDATE` + `INSERT` + `DELETE` transaction committed in **27.26 ms** writing 9 pages at **11.66 MiB** Peak RSS (`PRAGMA quick_check = ok`).
 
 ## A page of search
 

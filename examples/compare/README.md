@@ -24,7 +24,59 @@ Preparation sits outside the measured interval. For search, preparation inserts 
 
 Memory sqlite_plus work runs in a separate isolate. File sqlite_plus work opens `bench-sqlite-plus.db` with a redo log in that same isolate. An autocommit change syncs that redo once. The database pages stay unwritten until the redo passes 16 MiB or the database closes. A bulk integer update journals the addend instead of rewriting the leaves. A transaction commits on `COMMIT`, which is inside the measured interval, by the same redo sync. The measured file size is taken before close, so it includes the redo. The bench writes an empty image and an empty journal, flushes both, then passes `directoryEntryIsDurable: true`. That flag is the caller attestation. It is not a power-loss result. This path does not open a loopback socket. Native memory is sqflite `:memory:` with `singleInstance: false`. Native file stays `bench-native.db` under the application documents directory, opened by sqflite with its default journal mode. The memory and CPU figures on the screen are for the whole process and keep updating while a run is in progress.
 
-## 1000 rows
+## Phone log, `arm64-v8a` (1,000 & 10,000 rows, commit `ff42042`)
+
+Measured on a real Android `arm64-v8a` phone after adding single-row page-delta autocommits (`RollbackJournalPager.commitPageDelta`), in-place `appendLeafCell`, binary search in `RowidPagePatch`, and leaf-emptying freelist unlinking. Every pair matched on row count, `SUM(n)`, and hits. Ratio is `sqlite_plus / native` (lower is faster). Pre-close file sizes include the redo log.
+
+### 10,000 rows (`arm64-v8a`)
+
+| Operation | Storage | native | sqlite_plus | ratio | native CPU | sqlite_plus CPU | native size | sqlite_plus size |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Separate insert | Memory | 821.8 ms | **40.8 ms** | **0.05** | 970.0 ms | 60.0 ms | 228.0 KB | 224.0 KB |
+| Separate insert | File | 1.416 s | 1.433 s | 1.01 | 1.170 s | **780.0 ms** | 232.0 KB | 1.05 MB |
+| Transaction insert | Memory | 623.9 ms | **36.9 ms** | **0.06** | 640.0 ms | 50.0 ms | 228.0 KB | 224.0 KB |
+| Transaction insert | File | 723.9 ms | **81.0 ms** | **0.11** | 770.0 ms | **110.0 ms** | 232.0 KB | 225.7 KB |
+| Separate update | Memory | 779.5 ms | **69.0 ms** | **0.09** | 900.0 ms | 110.0 ms | 228.0 KB | 224.0 KB |
+| Separate update | File | 1.457 s | **1.354 s** | **0.93** | 1.210 s | **790.0 ms** | 232.0 KB | 711.0 KB |
+| Bulk update | Memory | 2.2 ms | **29 µs** | **0.01** | 0 µs | 0 µs | 228.0 KB | 224.0 KB |
+| Bulk update | File | 3.3 ms | **237 µs** | **0.07** | 0 µs | 0 µs | 232.0 KB | 225.7 KB |
+| Search | Memory | 829.7 ms | **60.0 ms** | **0.07** | 990.0 ms | 100.0 ms | 360.0 KB | 356.0 KB |
+| Search | File | 963.5 ms | **62.0 ms** | **0.06** | 1.130 s | **110.0 ms** | 364.0 KB | 571.5 KB |
+| Point lookup | Memory | 841.4 ms | **73.4 ms** | **0.09** | 980.0 ms | 140.0 ms | 228.0 KB | 224.0 KB |
+| Point lookup | File | 938.6 ms | **56.9 ms** | **0.06** | 1.100 s | **80.0 ms** | 232.0 KB | 225.7 KB |
+| VACUUM | Memory | 1.3 ms | **6 µs** | **0.00** | 0 µs | 0 µs | 228.0 KB | 224.0 KB |
+| VACUUM | File | 2.7 ms | **8 µs** | **0.00** | 0 µs | 0 µs | 232.0 KB | 225.7 KB |
+| Separate delete | Memory | 744.2 ms | **169.7 ms** | **0.23** | 860.0 ms | 260.0 ms | 228.0 KB | 8.0 KB |
+| Separate delete | File | 1.488 s | **1.448 s** | **0.97** | 1.250 s | **1.050 s** | 16.0 KB | 5.26 MB |
+| Delete all | Memory | **171 µs** | 2.3 ms | 13.32 | 0 µs | 10.0 ms | 228.0 KB | 8.0 KB |
+| Delete all | File | 541 µs | **288 µs** | **0.53** | 0 µs | 0 µs | 16.0 KB | 226.2 KB |
+
+### 1,000 rows (`arm64-v8a`)
+
+| Operation | Storage | native | sqlite_plus | ratio | native CPU | sqlite_plus CPU | native size | sqlite_plus size |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Separate insert | Memory | 100.5 ms | **4.0 ms** | **0.04** | 130.0 ms | 0 µs | 32.0 KB | 28.0 KB |
+| Separate insert | File | 261.8 ms | **110.2 ms** | **0.42** | 260.0 ms | **80.0 ms** | 36.0 KB | 115.0 KB |
+| Transaction insert | Memory | 77.6 ms | **5.2 ms** | **0.07** | 100.0 ms | 10.0 ms | 32.0 KB | 28.0 KB |
+| Transaction insert | File | 78.9 ms | **12.2 ms** | **0.15** | 90.0 ms | **30.0 ms** | 36.0 KB | 28.4 KB |
+| Separate update | Memory | 84.7 ms | **8.4 ms** | **0.10** | 100.0 ms | 10.0 ms | 32.0 KB | 28.0 KB |
+| Separate update | File | 166.7 ms | **118.1 ms** | **0.71** | 160.0 ms | **70.0 ms** | 36.0 KB | 82.9 KB |
+| Bulk update | Memory | 424 µs | **26 µs** | **0.06** | 0 µs | 0 µs | 32.0 KB | 28.0 KB |
+| Bulk update | File | 876 µs | **282 µs** | **0.32** | 0 µs | 0 µs | 36.0 KB | 28.5 KB |
+| Search | Memory | 83.5 ms | **5.1 ms** | **0.06** | 100.0 ms | 0 µs | 48.0 KB | 44.0 KB |
+| Search | File | 109.5 ms | **5.1 ms** | **0.05** | 150.0 ms | **0 µs** | 52.0 KB | 60.7 KB |
+| Point lookup | Memory | 86.9 ms | **8.8 ms** | **0.10** | 120.0 ms | 10.0 ms | 32.0 KB | 28.0 KB |
+| Point lookup | File | 107.0 ms | **7.8 ms** | **0.07** | 130.0 ms | **10.0 ms** | 36.0 KB | 28.4 KB |
+| VACUUM | Memory | 3.0 ms | **9 µs** | **0.00** | 0 µs | 0 µs | 32.0 KB | 28.0 KB |
+| VACUUM | File | 721 µs | **9 µs** | **0.01** | 0 µs | 0 µs | 36.0 KB | 28.4 KB |
+| Separate delete | Memory | 82.5 ms | **6.4 ms** | **0.08** | 100.0 ms | 10.0 ms | 32.0 KB | 8.0 KB |
+| Separate delete | File | 154.5 ms | **111.5 ms** | **0.72** | 150.0 ms | **70.0 ms** | 16.0 KB | 587.2 KB |
+| Delete all | Memory | **210 µs** | 2.0 ms | 9.53 | 0 µs | 0 µs | 32.0 KB | 8.0 KB |
+| Delete all | File | 420 µs | **252 µs** | **0.60** | 0 µs | 10.0 ms | 16.0 KB | 28.5 KB |
+
+Compared to the prior `10,000`-row phone run before `ff42042`, `File` separate insert dropped from `4.301 s` (CPU `4.91 s`) to `1.433 s` (CPU `780 ms`), `File` transaction insert dropped from `490.3 ms` to `81.0 ms`, `File` separate update dropped from `5.631 s` (CPU `6.14 s`) to `1.354 s` (CPU `790 ms`), and `File` separate delete dropped from `25.719 s` (CPU `27.18 s`, `10.65 MB`) to `1.448 s` (CPU `1.05 s`, `5.26 MB`).
+
+## 1000 rows (earlier baseline, versionCode 2003)
 
 The table below is the earlier sample: native on a file, sqlite_plus in memory, arm64 versionCode 2003. Every pair matched on row count, `SUM(n)`, and hits. The ratio is the measured sqlite_plus interval divided by the measured native interval. The app now records a memory pair and a file pair separately. The charts for the later file round are in the versionCode 2009 section.
 

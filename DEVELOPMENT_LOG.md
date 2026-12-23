@@ -1,5 +1,9 @@
 # Development log
 
+## 2026-12-23 — Large 1 GB+ paged engine, browser O(log N) keyset paging, and O(1) single-row file autocommits
+
+Implemented and verified the 1 GB+ paged storage engine (`a03ea0f`), fixed huge-table page-turn stalls in `browser/` via `O(log N)` keyset paging (`afterRowid` / `beforeRowid` / `fromEnd`, reverse `BtreeReader.seekTable`, and skipping automatic `COUNT(*)` on paged sessions, `8ab1fbe`), and eliminated `O(N^2)` single-row file autocommit overhead via `RowidPageDelta`, `RollbackJournalPager.commitPageDelta`, lazy `_Pages`, in-place `appendLeafCell`, binary search `_Pages.find`, and leaf-emptying freelist unlinking (`ff42042`). Verified with pinned SQLite 3.53.1 (`PRAGMA integrity_check = ok` across crash recovery, checkpoints, ascending/descending/random deletes), 94 core durability/DML tests, 356 ORM/changes/jobs tests, paired Linux x64 AOT benchmarks (`9.6×`–`19.4×` faster on 10k file separate writes), and real Android `arm64-v8a` phone runs (`examples/compare` 1k/10k rows and smooth 1 GB+ `browser` navigation). Updated `README.md`, `packages/sqlite_plus/README.md`, `examples/compare/README.md`, `browser/README.md`, and `benchmark_results/paged_engine/README.md`. No package publication or automatic merge to `main`.
+
 ## 2026-11-12 — Prepare sqlite_plus_jobs and document the planner
 
 `sqlite_plus_jobs` 0.0.1-dev.1 no longer sets `publish_to: none`. The changelog says it is prepared and not uploaded, and that `sqlite_plus` 0.1.14 must be uploaded first. The engine, workspace, ORM, inspector, and jobs READMEs now show the planner with the plans this tree returns: a covering index seek, a two-table inner join, one-end `MAX`, folded arithmetic, and a contradictory filter. Neither package was uploaded.
